@@ -94,8 +94,8 @@ STRATEGY_PARAM_SPECS: dict[str, dict[str, Any]] = {
     "stock_forecast_max_signals": {"type": "int", "min": 1, "max": 10, "desc": "Jumlah maksimum sinyal dip-buy saham AS yang diproses per siklus"},
     "volatile_atr_pct": {"type": "float", "min": 0.02, "max": 0.30, "desc": "ATR 24 jam minimum agar aset dianggap volatil (0.06 = 6%)"},
     "volatile_margin_mult": {"type": "float", "min": 0.3, "max": 1.0, "desc": "Pengali margin aset volatil; di bawah floor $2.50 -> SKIP (1.0 = nonaktif)"},
-    "risk_capital_usd": {"type": "float", "min": 10.0, "max": 100000.0, "desc": "Modal acuan pengaman drawdown (USD)"},
-    "max_drawdown_pct": {"type": "float", "min": 0.05, "max": 0.50, "desc": "Rugi terealisasi dari puncak (x modal acuan) yang menghentikan entry baru"},
+    "risk_capital_usd": {"type": "float", "min": 10.0, "max": 200.0, "desc": "Modal acuan pengaman drawdown (USD)"},
+    "max_drawdown_pct": {"type": "float", "min": 0.05, "max": 0.25, "desc": "Rugi terealisasi dari puncak (x modal acuan) yang menghentikan entry baru"},
     "drawdown_since_yyyymmdd": {"type": "int", "min": 20260101, "max": 20991231, "desc": "Tanggal mulai hitung drawdown (YYYYMMDD); geser untuk reset setelah evaluasi"},
 }
 

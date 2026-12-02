@@ -57,3 +57,24 @@ def test_ledger_tak_terbaca_memakai_status_tersimpan(tmp_path, monkeypatch):
     import sheet_logger
     monkeypatch.setattr(sheet_logger, "fetch_sheet_csv_rows_ex", lambda *a, **k: ([], "http_error"))
     assert walt_bot.check_drawdown_guard(regime_path=path)[0]
+
+
+def test_lengket_dari_ledger_tanpa_cache(tmp_path):
+    # Cache hilang (file state baru), rugi sudah pulih sebagian -> tetap aktif dari jejak ledger.
+    trades = [_t(3, -31.0), _t(4, 20.0)]
+    tripped, reason = walt_bot.check_drawdown_guard(regime_path=str(tmp_path / "baru.json"), trades=trades)
+    assert tripped and "terbesar" in reason
+
+
+def test_fail_closed_saat_ledger_tak_terbaca_tanpa_status(tmp_path, monkeypatch):
+    import sheet_logger
+    monkeypatch.setattr(sheet_logger, "fetch_sheet_csv_rows_ex", lambda *a, **k: ([], "http_error"))
+    tripped, reason = walt_bot.check_drawdown_guard(regime_path=str(tmp_path / "kosong.json"))
+    assert tripped and "fail-closed" in reason
+
+
+def test_batas_konfigurasi_diketatkan():
+    import strategy_config as sc
+    v = sc.validate_strategy_dict({"max_drawdown_pct": 0.5, "risk_capital_usd": 5000})
+    assert v["max_drawdown_pct"] == sc.DEFAULT_STRATEGY_CONFIG["max_drawdown_pct"]
+    assert v["risk_capital_usd"] == sc.DEFAULT_STRATEGY_CONFIG["risk_capital_usd"]
