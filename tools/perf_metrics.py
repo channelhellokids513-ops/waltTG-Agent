@@ -190,6 +190,33 @@ def report(trades: list[dict], legacy: int) -> str:
     return "\n".join(out)
 
 
+def telegram_summary(trades: list[dict], legacy: int, last_days: int = 7) -> str:
+    """Ringkasan pendek untuk Telegram: total, N hari terakhir, progres gerbang edge."""
+    from datetime import timedelta
+
+    s_all = stats(trades)
+    dated = [t for t in trades if t["ts"]]
+    recent: list[dict] = []
+    if dated:
+        last = max(t["ts"] for t in dated)
+        cutoff = last - timedelta(days=last_days)
+        recent = [t for t in dated if t["ts"] >= cutoff]
+    s_rec = stats(recent)
+    g = edge_gate(trades)
+    pf_ex = "inf" if g["ex_top"]["pf"] == float("inf") else f"{g['ex_top']['pf']:.2f}"
+    status = "LULUS" if g["passed"] else "BELUM"
+    lines = [
+        "📊 *Walt — Laporan Kinerja Harian*",
+        f"Total: n={s_all['n']} WR={s_all['wr']*100:.0f}% net=${s_all['net']:+.2f} PF={s_all['pf']:.2f}"
+        if s_all["pf"] != float("inf") else f"Total: n={s_all['n']} net=${s_all['net']:+.2f}",
+        f"{last_days} hari: n={s_rec['n']} WR={s_rec['wr']*100:.0f}% net=${s_rec['net']:+.2f}",
+        f"Gerbang edge: *{status}* — {g['realized']['n']}/{EDGE_MIN_TRADES} trade terukur, "
+        f"expectancy=${g['realized']['expectancy']:+.4f}, PF tanpa {g['top_asset'] or '-'}={pf_ex}",
+        f"(baris warisan dikeluarkan: {legacy})",
+    ]
+    return "\n".join(lines)
+
+
 def _load_env() -> None:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(root, ".env")
@@ -214,6 +241,10 @@ def main() -> int:
         return 1
     trades, legacy = parse_trades(rows)
     print(report(trades, legacy))
+    if "--telegram" in sys.argv:
+        from notifier import send_telegram  # noqa: E402
+
+        send_telegram(telegram_summary(trades, legacy))
     return 0
 
 

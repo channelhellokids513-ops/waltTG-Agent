@@ -61,7 +61,7 @@ DEFAULT_STRATEGY_CONFIG: dict[str, Any] = {
     "stock_forecast_max_signals": 3, # jumlah maksimum sinyal dip-buy saham AS per siklus
     # P2 (2026-12-02): tier aset volatil — pengali margin, tidak dinaikkan ke floor $2.50.
     "volatile_atr_pct": 0.06,        # ATR 24 jam >= 6% -> volatil
-    "volatile_margin_mult": 0.6,     # 1.0 = nonaktif
+    "volatile_margin_mult": 0.85,    # 1.0 = nonaktif (0.6 memblokir hampir semua; XTEN +$0.68 adalah aset volatil)
 }
 
 # Batasan aman agar perubahan dari Telegram tidak merusak proteksi modal

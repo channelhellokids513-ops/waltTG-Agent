@@ -86,10 +86,10 @@ class _Opp:
         self.funding_daily = funding
 
 
-def _margin(asset, atr=None, funding=0.005, balance=20.0):
+def _margin(asset, atr=None, funding=0.005, balance=20.0, equity=None):
     return walt_bot.calculate_dynamic_margin(
         available_balance=balance, active_slots=0, max_slots=5,
-        opp=_Opp(asset, funding), total_equity=balance, atr_24h_pct=atr,
+        opp=_Opp(asset, funding), total_equity=equity or balance, atr_24h_pct=atr,
     )
 
 
@@ -102,21 +102,22 @@ def test_klasifikasi_volatil():
 
 
 def test_volatil_di_floor_diskip_bukan_dinaikkan():
-    # base = 20*0.85/5 = 3.4 -> bluechip >= floor; MON 3.4*0.6=2.04 < 2.50 -> SKIP (0.0)
-    assert _margin("SOL") >= walt_bot.DEFAULT_MARGIN
-    assert _margin("MON") == 0.0
+    # base = 15*0.85/5 = 2.55 -> bluechip >= floor; MON 2.55*0.85=2.17 < 2.50 -> SKIP (0.0)
+    assert _margin("SOL", balance=15.0) >= walt_bot.DEFAULT_MARGIN
+    assert _margin("MON", balance=15.0) == 0.0
 
 
 def test_volatil_conviction_tinggi_tetap_masuk_dengan_ukuran_lebih_kecil():
-    big = _margin("MON", funding=0.01, balance=60.0)
-    ref = _margin("SOL", funding=0.01, balance=60.0)
+    # equity besar -> plafon 15% tidak mengikat, sehingga pengali terlihat
+    big = _margin("MON", funding=0.01, balance=20.0, equity=200.0)
+    ref = _margin("SOL", funding=0.01, balance=20.0, equity=200.0)
     assert walt_bot.DEFAULT_MARGIN <= big < ref
 
 
 def test_mult_satu_menonaktifkan(monkeypatch):
     monkeypatch.setattr(walt_bot, "VOLATILE_MARGIN_MULT", 1.0)
     assert not walt_bot.is_volatile_asset("MON")
-    assert _margin("MON") >= walt_bot.DEFAULT_MARGIN
+    assert _margin("MON", balance=15.0) >= walt_bot.DEFAULT_MARGIN
 
 
 def test_config_spec_baru_tervalidasi():
@@ -173,3 +174,10 @@ def test_autoclose_trigger_dihitung_di_gerbang_edge():
     trades, _ = pm.parse_trades(rows)
     g = pm.edge_gate(trades)
     assert g["realized"]["n"] == 60 and g["passed"]
+
+
+def test_telegram_summary_memuat_progres_gerbang():
+    rows = [HDR, _row("A", 0.1, "autoclose_trigger"), _row("B", -0.05, "mark_at_detection")]
+    trades, legacy = pm.parse_trades(rows)
+    msg = pm.telegram_summary(trades, legacy)
+    assert "1/50" in msg and "BELUM" in msg

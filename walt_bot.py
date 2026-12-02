@@ -271,7 +271,7 @@ MAX_SLOTS_CAP = 15              # Batas atas slot posisi terbuka dari STRATEGY_C
 # ukuran sama dengan bluechip. Aset volatil kena pengali margin < 1 dan, seperti HALF, TIDAK
 # dinaikkan ke floor $2.50 -> praktis hanya masuk bila conviction (funding/konsensus) tinggi.
 VOLATILE_ATR_PCT = 0.06         # ATR 24 jam >= 6% -> volatil
-VOLATILE_MARGIN_MULT = 0.6      # 1.0 = nonaktif
+VOLATILE_MARGIN_MULT = 0.85     # 1.0 = nonaktif; 0.85: di floor ~$2.9 hanya conviction lemah yang skip
 HIGH_VOL_ASSETS = {"MON", "LIT", "VVV"}  # whitelist yang terbukti volatil walau ATR tak tersedia
 
 try:

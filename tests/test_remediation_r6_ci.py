@@ -56,7 +56,7 @@ PERMISSIONS_ALLOWLIST = {
 
 def test_semua_workflow_punya_blok_permissions_eksplisit():
     files = sorted(glob.glob(WORKFLOW_GLOB))
-    assert len(files) == 7, f"diharapkan 7 workflow, dapat {len(files)}"
+    assert len(files) == 8, f"diharapkan 8 workflow (termasuk perf-report), dapat {len(files)}"
     for f in files:
         wf = _load(f)
         assert "permissions" in wf, f"{f}: blok permissions tidak ada (token mewarisi default)"
