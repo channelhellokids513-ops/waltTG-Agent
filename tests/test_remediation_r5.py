@@ -294,18 +294,18 @@ def test_r5_3_migration_unifies_10_and_14_col_rows_to_15_and_is_idempotent(tmp_p
     assert res_dry["applied"] is False
     assert csv_file.read_text(encoding="utf-8") == before_raw
 
-    # Apply pertama -> semua baris 15 kolom, backup terbentuk, semua nilai lama utuh
+    # Apply pertama -> semua baris 16 kolom (Engine ditambahkan 2026-12-03), backup terbentuk, semua nilai lama utuh
     res_apply1 = migrate_closed_ledger(str(csv_file), apply=True)
     assert res_apply1["applied"] is True
     assert res_apply1["backup_path"] and Path(res_apply1["backup_path"]).exists()
 
     rows_after = list(csv.reader(csv_file.open("r", encoding="utf-8")))
-    assert len(sheet_logger.CLOSED_POSITIONS_HEADERS) == 15
-    assert sheet_logger.CLOSED_POSITIONS_HEADERS[-1] == "Exit Price Source"
+    assert len(sheet_logger.CLOSED_POSITIONS_HEADERS) == 16
+    assert sheet_logger.CLOSED_POSITIONS_HEADERS[-2:] == ["Exit Price Source", "Engine"]
     assert rows_after[0] == sheet_logger.CLOSED_POSITIONS_HEADERS
-    assert all(len(r) == 15 for r in rows_after)
-    assert rows_after[1][:10] == row_10 and rows_after[1][10:] == ["", "", "", "", ""]
-    assert rows_after[2][:14] == row_14 and rows_after[2][14:] == [""]
+    assert all(len(r) == 16 for r in rows_after)
+    assert rows_after[1][:10] == row_10 and rows_after[1][10:] == [""] * 6
+    assert rows_after[2][:14] == row_14 and rows_after[2][14:] == ["", ""]
 
     # Apply kedua -> idempoten (tidak mengubah isi)
     snap_after_1 = csv_file.read_text(encoding="utf-8")

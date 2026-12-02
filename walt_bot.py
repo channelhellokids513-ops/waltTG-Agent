@@ -3130,6 +3130,7 @@ def _record_position_close(
             closed_at=datetime.now(timezone.utc).isoformat(),
             opened_at=pos.opened_at,
             exit_source=resolved_source,
+            engine=engine_label(getattr(pos, "signal_source", "")),
         )
         _record_closed_id(pos_key)
     except Exception as e:
@@ -3585,6 +3586,16 @@ def _load_forecast_position_meta(regime_path: str = "logs/market_regime.json") -
     except Exception as exc:
         log.debug(f"Gagal load forecast_positions meta: {exc}")
         return {}
+
+
+def engine_label(signal_source: Optional[str]) -> str:
+    """Label engine untuk ledger: E2 = price_forecast, E1 = funding carry, '' = tidak diketahui."""
+    src = str(signal_source or "").strip().lower()
+    if src == "price_forecast":
+        return "E2"
+    if src == "funding":
+        return "E1"
+    return ""
 
 
 def _clear_forecast_position_meta(
@@ -4364,6 +4375,11 @@ def _detect_and_log_exchange_closes(
 
     current_snapshot: dict[str, dict] = {}
     verdict_failures: list[str] = []
+    try:
+        engine_meta = _load_forecast_position_meta()
+    except Exception as exc:
+        log.debug(f"Engine meta tidak terbaca untuk snapshot ({type(exc).__name__}): {exc}")
+        engine_meta = {}
     for p in active_positions:
         if str(p.get("status", "open")).lower() not in ("open", "active"):
             continue
@@ -4393,6 +4409,9 @@ def _detect_and_log_exchange_closes(
             "sl": float(sl_val) if sl_val else None,
             "opened_at": str(p.get("opened_at") or p.get("created_at") or prev_info.get("opened_at") or ""),
             "verdict": verdict,
+            # Engine pembuka posisi; dibaca saat bursa menutupnya (meta forecast bisa sudah dihapus).
+            "engine": engine_label((engine_meta.get(cid_str) or {}).get("signal_source"))
+            or str(prev_info.get("engine") or ""),
         }
     _log_failure_summary("detect_exchange_closes.infer_verdict", verdict_failures, total=len(active_positions))
 
@@ -4567,6 +4586,7 @@ def _detect_and_log_exchange_closes(
                     opened_at=str(cp.get("created_at") or cp.get("opened_at") or prev_info.get("opened_at") or ""),
                     filepath=closed_csv_path,
                     exit_source=exit_source,
+                    engine=str(prev_info.get("engine") or ""),
                 )
                 _record_closed_id(dedupe_id, path=closed_ids_path)
                 known_closed_ids.add(dedupe_id)
