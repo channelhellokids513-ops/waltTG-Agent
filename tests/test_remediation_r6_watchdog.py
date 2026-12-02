@@ -39,8 +39,13 @@ def _step_with_id(steps: list[dict], step_id: str) -> dict:
     return found[0]
 
 
+@pytest.fixture(autouse=True)
+def _no_recheck_sleep(monkeypatch):
+    monkeypatch.setenv("WATCHDOG_RECHECK_DELAY_SEC", "0")
+
+
 class FakeGh:
-    """Papan ketik keluaran `gh run list` / `gh workflow run`."""
+    """Papan ketik keluaran `gh run list` / `gh workflow run` tanpa filter `--status`."""
 
     def __init__(self, success_by_workflow: dict[str, list[dict]], active: dict[str, list[str]] | None = None):
         self.success = success_by_workflow
@@ -55,17 +60,21 @@ class FakeGh:
             self.dispatched.append(cmd[-1])
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         workflow = cmd[cmd.index("--workflow") + 1]
-        if "--status" in cmd and cmd[cmd.index("--status") + 1] == "success":
-            rows = self.success.get(workflow, [])
-        else:
-            rows = [{"status": s} for s in self.active.get(workflow, [])]
+        assert "--status" not in cmd, f"query tidak boleh lagi memakai --status: {joined}"
+        rows = list(self.success.get(workflow, []))
+        rows.extend({"status": s, "conclusion": "", "databaseId": 99} for s in self.active.get(workflow, []))
         return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
 
 
 def _runs(minutes_ago: list[float]) -> list[dict]:
     now = datetime.now(timezone.utc)
     return [
-        {"updatedAt": (now - timedelta(minutes=m)).isoformat(), "databaseId": 1}
+        {
+            "updatedAt": (now - timedelta(minutes=m)).isoformat(),
+            "status": "completed",
+            "conclusion": "success",
+            "databaseId": 1,
+        }
         for m in minutes_ago
     ]
 
@@ -272,3 +281,84 @@ def test_watchdog_tidak_permnah_mengubah_timeout_atau_concurrency_group():
     assert wf["concurrency"]["group"] == "walt-watchdog"
     assert wf["concurrency"]["cancel-in-progress"] is False
     assert wf[True]["schedule"][0]["cron"] == "0 * * * *" or wf["on"]["schedule"][0]["cron"] == "0 * * * *"
+
+
+def test_daftar_tanpa_filter_berisi_success_5_menit_bukan_stale():
+    now = datetime.now(timezone.utc)
+    calls: list[list[str]] = []
+
+    def _run(cmd, *a, **k):
+        calls.append(list(cmd))
+        payload = [{
+            "status": "completed",
+            "conclusion": "success",
+            "updatedAt": (now - timedelta(minutes=5)).isoformat(),
+            "createdAt": (now - timedelta(minutes=7)).isoformat(),
+            "databaseId": 101,
+        }]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    rows = wd.collect_rows(now, run=_run)
+    assert all(r["verdict"] == "OK" for r in rows)
+    assert all(r["age_min"] == pytest.approx(5.0, abs=0.05) for r in rows)
+    assert all("--status" not in c for c in calls), "query gh tidak boleh memakai --status"
+
+
+def test_in_progress_dan_failure_diabaikan_success_40_menit_stale():
+    now = datetime.now(timezone.utc)
+
+    def _run(cmd, *a, **k):
+        wf = cmd[cmd.index("--workflow") + 1]
+        if wf == "risk-monitor.yml":
+            payload = [
+                {"status": "in_progress", "conclusion": "", "createdAt": (now - timedelta(minutes=2)).isoformat(), "databaseId": 3},
+                {"status": "completed", "conclusion": "failure", "updatedAt": (now - timedelta(minutes=5)).isoformat(), "databaseId": 2},
+                {"status": "completed", "conclusion": "success", "updatedAt": (now - timedelta(minutes=40)).isoformat(), "databaseId": 1},
+            ]
+        else:
+            payload = [{"status": "completed", "conclusion": "success", "updatedAt": (now - timedelta(minutes=10)).isoformat(), "databaseId": 9}]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    rows = wd.collect_rows(now, run=_run)
+    rm = next(r for r in rows if r["workflow"] == "risk-monitor.yml")
+    assert rm["age_min"] == pytest.approx(40.0, abs=0.05)
+    assert rm["verdict"] == "STALE (+10m)"
+
+
+def test_recheck_pertama_stale_kedua_ok_tidak_kirim_alert(monkeypatch, tmp_path):
+    now = datetime.now(timezone.utc)
+    calls_by_wf: dict[str, int] = {}
+    sleeps: list[float] = []
+    sent: list[str] = []
+    dispatched: list[str] = []
+
+    def _run(cmd, *a, **k):
+        wf = cmd[cmd.index("--workflow") + 1]
+        calls_by_wf[wf] = calls_by_wf.get(wf, 0) + 1
+        if wf == "risk-monitor.yml":
+            age = 45.0 if calls_by_wf[wf] == 1 else 4.0
+        else:
+            age = 10.0
+        payload = [{
+            "status": "completed",
+            "conclusion": "success",
+            "updatedAt": (now - timedelta(minutes=age)).isoformat(),
+            "databaseId": 10 + calls_by_wf[wf],
+        }]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(wd, "RUNNER", _run)
+    monkeypatch.setattr(wd, "SLEEPER", lambda sec: sleeps.append(sec))
+    monkeypatch.setattr(wd, "send_alert", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(wd, "dispatch_workflow", lambda wf, run=None: dispatched.append(wf) or "dispatched")
+    monkeypatch.setenv("WATCHDOG_RECHECK_DELAY_SEC", "60")
+    monkeypatch.setenv("MAINTENANCE_MODE", "false")
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    assert wd.main([]) == 0
+    assert sleeps == [60.0], "harus menunggu 60 detik sekali untuk konfirmasi ulang"
+    assert sent == [], "pembacaan kedua OK -> tidak boleh kirim alert"
+    assert dispatched == [], "pembacaan kedua OK -> tidak boleh dispatch"
+    table = summary.read_text(encoding="utf-8")
+    assert "45.0 mnt" in table and "4.0 mnt" in table and "OK" in table
