@@ -166,3 +166,10 @@ def test_report_tidak_crash_dengan_karakter_unicode():
     trades, legacy = pm.parse_trades(rows)
     out = pm.report(trades, legacy)
     assert "legacy_excluded=0" in out and "gerbang edge" in out
+
+
+def test_autoclose_trigger_dihitung_di_gerbang_edge():
+    rows = [HDR] + [_row(f"A{i}", 0.1 if i % 2 else -0.04, "autoclose_trigger") for i in range(60)]
+    trades, _ = pm.parse_trades(rows)
+    g = pm.edge_gate(trades)
+    assert g["realized"]["n"] == 60 and g["passed"]

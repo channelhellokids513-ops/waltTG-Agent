@@ -5,8 +5,8 @@ Dipindah dari `logs_audit/perf_metrics.py` (gitignored) agar teruji dan terlacak
 Aturan data (lihat evaluasi 2026-12-02):
 - Baris WARISAN (sebelum kolom `Exit Price Source` diisi) yang PnL-nya 0 dikeluarkan dari metrik:
   PnL 0 di sana berarti "tidak tercatat", bukan impas. Sheet TIDAK diubah (ledger = jejak audit).
-- Metrik dipisah per sumber harga exit. Hanya `realized_fill` yang layak dipakai untuk klaim edge.
-- Gerbang edge (P5): n_realized >= 50, expectancy > 0, profit factor > 1.2 TANPA aset terbaik.
+- Metrik dipisah per sumber harga exit. Hanya fill riil + `autoclose_trigger` yang dipakai untuk klaim edge.
+- Gerbang edge (P5): n (fill riil + autoclose_trigger) >= 50, expectancy > 0, profit factor > 1.2 TANPA aset terbaik.
 """
 from __future__ import annotations
 
@@ -16,9 +16,13 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Iterable, Optional
 
-# Sumber yang berasal dari eksekusi riil (label dari walt_bot._extract_close_exit_price & recovery).
-# `autoclose_trigger` SENGAJA tidak masuk: lebih dekat ke fill dari mark, tetapi tetap estimasi.
-REALIZED_SOURCES = frozenset({"exchange_fill", "response_position", "exchange_realized_pnl", "exchange_closed_field"})
+# Sumber exit yang layak untuk gerbang edge. Fill riil + `autoclose_trigger` (keputusan pemilik
+# 2026-12-02: syarat diturunkan karena Walt tidak menyediakan fill/realized PnL untuk auto-close;
+# trigger adalah estimasi terdekat ke fill). mark_at_detection & snapshot_estimate tetap TIDAK masuk.
+REALIZED_SOURCES = frozenset({
+    "exchange_fill", "response_position", "exchange_realized_pnl", "exchange_closed_field",
+    "autoclose_trigger",
+})
 EDGE_MIN_TRADES = 50
 EDGE_MIN_PF_EX_TOP = 1.2
 
@@ -173,7 +177,7 @@ def report(trades: list[dict], legacy: int) -> str:
 
     g = edge_gate(trades)
     out.append(
-        f"\n-- gerbang edge (realized_fill) -- {'LULUS' if g['passed'] else 'BELUM'}"
+        f"\n-- gerbang edge (fill riil + trigger) -- {'LULUS' if g['passed'] else 'BELUM'}"
         f" top_asset={g['top_asset']} {'; '.join(g['reasons'])}"
     )
     out.append("\n-- semua trade (urut waktu) --")
