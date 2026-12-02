@@ -211,3 +211,15 @@ def test_perf_metrics_memisah_per_engine():
     trades, _ = pm.parse_trades(rows)
     assert [t["engine"] for t in trades] == ["E2", "E1", "?"]
     assert "-- per engine --" in pm.report(trades, 0)
+def test_log_close_mengirim_dedupe_position_id(monkeypatch, tmp_path):
+    import sheet_logger
+
+    sent = []
+    monkeypatch.setenv("GOOGLE_SHEET_WEBHOOK_URL", "https://script.google.com/macros/s/x/exec")
+    monkeypatch.setattr(sheet_logger, "_post_webhook", lambda payload, url, *a, **k: sent.append(payload) or True)
+    sheet_logger.log_close(
+        asset="BRENTOIL", side="long", contract_id=159, entry_price=94.56, exit_price=95.13,
+        margin=2.94, pnl_quote=0.0353, funding_quote=0.0, reason="TP", position_id="pid-1", exit_source="autoclose_trigger",
+        filepath=str(tmp_path / "c.csv"),
+    )
+    assert sent and sent[0]["dedupe"] == {"field": "Position ID", "scan_rows": 500}

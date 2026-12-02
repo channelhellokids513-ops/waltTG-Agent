@@ -948,6 +948,10 @@ def log_close(
                 "sheet": "Closed_Positions",
                 "header": CLOSED_POSITIONS_HEADERS,
                 "rows": [row],
+                # _post_webhook mencoba ulang hingga 3x: bila Apps Script sudah menulis tapi
+                # responsnya timeout, retry menulis baris kedua (BRENTOIL 2026-12-02 16:30Z).
+                # Dedupe server-side per Position ID membuat retry idempoten.
+                "dedupe": {"field": "Position ID", "scan_rows": 500},
             },
             webhook_url,
         )

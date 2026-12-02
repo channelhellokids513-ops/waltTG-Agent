@@ -273,6 +273,10 @@ MAX_SLOTS_CAP = 15              # Batas atas slot posisi terbuka dari STRATEGY_C
 VOLATILE_ATR_PCT = 0.06         # ATR 24 jam >= 6% -> volatil
 VOLATILE_MARGIN_MULT = 0.85     # 1.0 = nonaktif; 0.85: di floor ~$2.9 hanya conviction lemah yang skip
 HIGH_VOL_ASSETS = {"MON", "LIT", "VVV"}  # whitelist yang terbukti volatil walau ATR tak tersedia
+# Pengaman drawdown dari puncak (lihat check_drawdown_guard). Default = modal maksimal pemilik.
+RISK_CAPITAL_USD = 200.0
+MAX_DRAWDOWN_PCT = 0.15
+DRAWDOWN_SINCE_YYYYMMDD = 20261203
 
 try:
     from strategy_config import load_strategy_config as _load_strategy_config
@@ -290,6 +294,9 @@ try:
     MAX_SLOTS_CAP = max(1, min(15, int(_rt_cfg.get("max_slots_cap", MAX_SLOTS_CAP))))
     VOLATILE_ATR_PCT = float(_rt_cfg.get("volatile_atr_pct", VOLATILE_ATR_PCT))
     VOLATILE_MARGIN_MULT = float(_rt_cfg.get("volatile_margin_mult", VOLATILE_MARGIN_MULT))
+    RISK_CAPITAL_USD = float(_rt_cfg.get("risk_capital_usd", RISK_CAPITAL_USD))
+    MAX_DRAWDOWN_PCT = float(_rt_cfg.get("max_drawdown_pct", MAX_DRAWDOWN_PCT))
+    DRAWDOWN_SINCE_YYYYMMDD = int(_rt_cfg.get("drawdown_since_yyyymmdd", DRAWDOWN_SINCE_YYYYMMDD))
 except Exception as _cfg_exc:
     logging.getLogger("walt-bot").warning(
         f"Gagal memuat konfigurasi strategi bersama ({_cfg_exc}); fallback ke DEFAULT_STRATEGY_CONFIG."
@@ -4069,6 +4076,87 @@ def check_daily_circuit_breaker(
     return False, "OK"
 
 
+def realized_drawdown(trades: list[dict], since_yyyymmdd: int) -> tuple[float, float, float]:
+    """(net_kumulatif, puncak_kumulatif, drawdown) dari PnL terealisasi sejak tanggal reset.
+
+    Murni & deterministik. Puncak dimulai dari 0 (titik reset), jadi rugi sejak hari pertama
+    langsung terhitung sebagai drawdown.
+    """
+    since = str(int(since_yyyymmdd))
+    since_key = f"{since[:4]}-{since[4:6]}-{since[6:8]}"
+    rows = sorted(
+        (t for t in trades if t.get("ts") and t["ts"].strftime("%Y-%m-%d") >= since_key),
+        key=lambda t: t["ts"],
+    )
+    cum = peak = 0.0
+    for t in rows:
+        cum += float(t["pnl"])
+        peak = max(peak, cum)
+    return cum, peak, peak - cum
+
+
+def check_drawdown_guard(
+    regime_path: str = "logs/market_regime.json",
+    trades: Optional[list[dict]] = None,
+    send_alert: bool = True,
+) -> tuple[bool, str]:
+    """Hentikan entry baru bila rugi terealisasi dari puncak >= MAX_DRAWDOWN_PCT x RISK_CAPITAL_USD.
+
+    Celah yang ditutup: circuit breaker harian hanya melihat satu hari, sehingga rugi kecil
+    beruntun berminggu-minggu tidak pernah memicunya. Basis ledger (bukan saldo) membuatnya kebal
+    setoran/penarikan. LENGKET: sekali aktif tetap aktif sampai `drawdown_since_yyyymmdd` digeser.
+    Bila ledger gagal dibaca, keadaan terakhir yang tersimpan dipakai (tidak membuka diam-diam).
+    """
+    state = _load_execution_regime(regime_path)
+    g = state.get("drawdown_guard") if isinstance(state.get("drawdown_guard"), dict) else {}
+    if g.get("since") != DRAWDOWN_SINCE_YYYYMMDD:
+        g = {"since": DRAWDOWN_SINCE_YYYYMMDD, "tripped": False, "alert_sent": False}
+    limit = MAX_DRAWDOWN_PCT * RISK_CAPITAL_USD
+
+    if trades is None:
+        try:
+            import sheet_logger as _sl
+            from tools.perf_metrics import parse_trades
+            rows, _status = _sl.fetch_sheet_csv_rows_ex(
+                "Closed_Positions", expected_col_name="Exit Price ($)"
+            )
+            trades = parse_trades(rows)[0] if rows else None
+        except Exception as exc:
+            log.warning(f"Drawdown guard: ledger tidak terbaca ({type(exc).__name__}): {exc}")
+            trades = None
+    if trades is None:
+        if g.get("tripped"):
+            return True, "pengaman drawdown aktif (status tersimpan; ledger tidak terbaca)"
+        return False, "OK (ledger tidak terbaca)"
+
+    cum, peak, dd = realized_drawdown(trades, DRAWDOWN_SINCE_YYYYMMDD)
+    g.update({"net": round(cum, 4), "peak": round(peak, 4), "drawdown": round(dd, 4)})
+    if g.get("tripped") or dd >= limit:
+        g["tripped"] = True
+        reason = (
+            f"pengaman drawdown aktif: rugi ${dd:.2f} dari puncak >= batas ${limit:.2f} "
+            f"({MAX_DRAWDOWN_PCT*100:.0f}% x ${RISK_CAPITAL_USD:.0f}); entry baru berhenti sampai "
+            f"drawdown_since_yyyymmdd digeser"
+        )
+        if send_alert and not g.get("alert_sent"):
+            g["alert_sent"] = True
+            try:
+                send_telegram(
+                    "🛑 *PENGAMAN DRAWDOWN AKTIF*\n"
+                    f"Rugi terealisasi dari puncak `${dd:.2f}` (batas `${limit:.2f}`).\n"
+                    "Entry baru dihentikan. Posisi terbuka tetap dijaga risk monitor.\n"
+                    "Evaluasi dulu, lalu geser `drawdown_since_yyyymmdd` untuk melanjutkan."
+                )
+            except Exception as exc:
+                log.warning(f"Gagal kirim alert drawdown: {exc}")
+        state["drawdown_guard"] = g
+        _save_execution_regime(state, regime_path=regime_path)
+        return True, reason
+    state["drawdown_guard"] = g
+    _save_execution_regime(state, regime_path=regime_path)
+    return False, "OK"
+
+
 def _update_regime_state(
     category: Literal["market", "crypto"],
     opps: list[Opportunity],
@@ -5571,6 +5659,8 @@ def scan_with_research(
         )
 
         cb_tripped, cb_reason = check_daily_circuit_breaker(total_equity)
+        if not cb_tripped:
+            cb_tripped, cb_reason = check_drawdown_guard()
         if cb_tripped:
             log.warning(f"🚨 [CIRCUIT BREAKER] {cb_reason}")
             raw_opps = []
@@ -6083,6 +6173,8 @@ def market_execute(
     # Gear 3 memberi izin setiap keputusan trading melakukan penelitian & analisa AI tanpa cap
     max_otf_calls = len(opps) if full_research_gear3 else (max_slots * 2)
     cb_tripped, cb_reason = check_daily_circuit_breaker(total_equity)
+    if not cb_tripped:
+        cb_tripped, cb_reason = check_drawdown_guard()
     if cb_tripped:
         log.warning(f"🚨 [CIRCUIT BREAKER] {cb_reason}")
         opps = []
