@@ -183,6 +183,34 @@ def test_telegram_summary_memuat_progres_gerbang():
     assert "1/50" in msg and "BELUM" in msg
 
 
+# ---------------- Kolom Engine (2026-12-03) ----------------
+def test_engine_label():
+    assert walt_bot.engine_label("price_forecast") == "E2"
+    assert walt_bot.engine_label("funding") == "E1"
+    assert walt_bot.engine_label(None) == ""
+
+
+def test_log_close_menulis_kolom_engine(tmp_path, monkeypatch):
+    import csv
+    import sheet_logger
+
+    monkeypatch.delenv("GOOGLE_SHEET_WEBHOOK_URL", raising=False)
+    path = tmp_path / "c.csv"
+    sheet_logger.log_close(
+        asset="ETH", side="long", contract_id=1, entry_price=100, exit_price=101, margin=2.5,
+        pnl_quote=0.05, funding_quote=0.0, reason="TP", filepath=str(path), engine="E2",
+    )
+    rows = list(csv.reader(path.open(encoding="utf-8")))
+    assert rows[0][-1] == "Engine" and rows[1][-1] == "E2"
+
+
+def test_perf_metrics_memisah_per_engine():
+    hdr = HDR + ["Engine"]
+    rows = [hdr, _row("A", 0.1, "autoclose_trigger") + ["E2"], _row("B", -0.1, "autoclose_trigger") + ["E1"],
+            _row("C", -0.2, "mark_at_detection")]
+    trades, _ = pm.parse_trades(rows)
+    assert [t["engine"] for t in trades] == ["E2", "E1", "?"]
+    assert "-- per engine --" in pm.report(trades, 0)
 def test_log_close_mengirim_dedupe_position_id(monkeypatch, tmp_path):
     import sheet_logger
 

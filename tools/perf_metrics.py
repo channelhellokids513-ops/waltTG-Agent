@@ -70,6 +70,7 @@ def parse_trades(rows: list[list[str]]) -> tuple[list[dict], int]:
     i_margin, i_pnl, i_fund = idx("Margin ($)"), idx("PnL ($)"), idx("Funding ($)")
     i_reason, i_src = idx("Alasan Close"), idx("Exit Price Source")
     i_closed, i_opened = idx("Closed At (exchange)"), idx("Opened At (exchange)")
+    i_engine = idx("Engine")
 
     trades: list[dict] = []
     legacy = 0
@@ -95,6 +96,7 @@ def parse_trades(rows: list[list[str]]) -> tuple[list[dict], int]:
                 "fund": _f(cell(r, i_fund)),
                 "reason": cell(r, i_reason),
                 "src": src or "legacy",
+                "engine": cell(r, i_engine) or "?",
                 "closed": parse_dt(cell(r, i_closed)),
                 "opened": parse_dt(cell(r, i_opened)),
             }
@@ -159,8 +161,11 @@ def report(trades: list[dict], legacy: int) -> str:
     for day in sorted({t["ts"].date() for t in trades if t["ts"]}):
         out.append(_line(str(day), stats(t for t in trades if t["ts"] and t["ts"].date() == day)))
 
-    groups: dict[str, dict[str, list]] = {"sumber exit": defaultdict(list), "alasan close": defaultdict(list)}
+    groups: dict[str, dict[str, list]] = {
+        "engine": defaultdict(list), "sumber exit": defaultdict(list), "alasan close": defaultdict(list),
+    }
     for t in trades:
+        groups["engine"][t.get("engine", "?")].append(t)
         groups["sumber exit"][t["src"]].append(t)
         groups["alasan close"][t["reason"][:48]].append(t)
     for title, g in groups.items():

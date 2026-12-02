@@ -717,7 +717,7 @@ CLOSED_POSITIONS_HEADERS = [
     "Timestamp (UTC)", "Asset", "Sisi", "Contract ID", "Entry Price ($)",
     "Exit Price ($)", "Margin ($)", "PnL ($)", "Funding ($)", "Alasan Close",
     "Position ID", "Closed At (exchange)", "Strategy Version", "Opened At (exchange)",
-    "Exit Price Source"
+    "Exit Price Source", "Engine"
 ]
 
 _CLOSED_POSITIONS_CANONICAL_IDX: dict[str, int] = {
@@ -896,6 +896,7 @@ def log_close(
     filepath: str = "logs/closed_history.csv",
     exit_source: str = "",
     webhook: bool = True,
+    engine: str = "",
 ) -> dict:
     """
     Catat penutupan posisi ke sheet 'Closed_Positions' via webhook dan ke logs/closed_history.csv.
@@ -929,6 +930,7 @@ def log_close(
         strat_ver,
         str(opened_at or ""),
         str(exit_source or ""),
+        str(engine or ""),
     ]
 
     with open(filepath, "a", newline="", encoding="utf-8") as f:
