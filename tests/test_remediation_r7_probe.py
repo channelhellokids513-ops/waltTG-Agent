@@ -336,7 +336,7 @@ def test_statistik_gviz_membedakan_basi_dari_waktu_tak_dikenal(monkeypatch):
     assert status == "ok" and list(res) == ["SPY"]
     assert stat["baris"] == 3 and stat["segar"] == 1
     assert stat["basi"] == 1 and stat["waktu_tidak_dikenali"] == 1
-    assert stat["terbaru"] and "2026-11" in stat["terbaru"]
+    assert stat["terbaru"] and stat["terbaru"][:7] == baris_segar[0][:7]  # dulu "2026-11" hardcoded -> bom waktu
 
 
 def test_probe_mencetak_statistik_gviz(monkeypatch, capsys):
