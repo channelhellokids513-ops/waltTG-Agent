@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -64,6 +65,8 @@ ACTIVE_STATES = ("queued", "in_progress", "waiting", "pending")
 # 50 menit < kadens cron 60 menit yang "dijanjikan", jadi dispatch hanya terjadi saat cron menguap.
 WATCHDOG_WORKFLOW = "watchdog.yml"
 WATCHDOG_KEEPALIVE_MIN = 50.0
+RECHECK_DELAY_SEC = 60.0
+SLEEPER = time.sleep
 
 # Late binding: fungsi memakai RUNNER saat dipanggil (bukan saat modul di-import), sehingga test
 # bisa menyuntik tanpa menyentuh subprocess global. Default argumen yang mengikat subprocess.run
@@ -89,14 +92,22 @@ def _gh_json(args: list[str], run=None) -> list[dict]:
 
 
 def latest_success_age_minutes(workflow: str, now: datetime, run=None) -> float | None:
-    """Usia (menit) run `success` terbaru untuk workflow; None bila belum pernah sukses."""
+    """Usia (menit) run `success` terbaru untuk workflow; None bila belum pernah sukses.
+
+    Query memakai daftar tanpa filter `--status` lalu disaring di Python karena endpoint
+    GitHub dengan `--status success` memakai indeks terpisah yang bisa tertinggal puluhan menit.
+    """
     runs = _gh_json(
-        ["run", "list", "--workflow", workflow, "--status", "success", "--limit", "5",
-         "--json", "createdAt,updatedAt,databaseId"],
+        ["run", "list", "--workflow", workflow, "--limit", "20",
+         "--json", "createdAt,updatedAt,status,conclusion,databaseId"],
         run=run,
     )
     ages: list[float] = []
     for r in runs:
+        if str(r.get("status", "")).lower() != "completed":
+            continue
+        if str(r.get("conclusion", "")).lower() != "success":
+            continue
         ts_str = r.get("updatedAt") or r.get("createdAt")
         if not ts_str:
             continue
@@ -132,17 +143,61 @@ def evaluate(rows: list[dict]) -> list[dict]:
 def collect_rows(now: datetime, run=None) -> list[dict]:
     rows = []
     for spec in SPECS:
+        age = latest_success_age_minutes(spec["workflow"], now, run=run)
         rows.append(
             {
                 "workflow": spec["workflow"],
                 "label": spec["label"],
                 "cadence_min": spec["cadence_min"],
                 "threshold_min": spec["threshold_min"],
-                "age_min": latest_success_age_minutes(spec["workflow"], now, run=run),
+                "age_min": age,
+                "age_min_first": age,
+                "age_min_recheck": None,
+                "rechecked": False,
                 "source": spec["source"],
             }
         )
     return evaluate(rows)
+
+
+def _resolve_recheck_delay(delay_sec: float | None) -> float:
+    if delay_sec is not None:
+        return max(0.0, float(delay_sec))
+    raw = (os.environ.get("WATCHDOG_RECHECK_DELAY_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return RECHECK_DELAY_SEC
+    return RECHECK_DELAY_SEC
+
+
+def recheck_stale_rows(
+    rows: list[dict],
+    run=None,
+    now_fn=None,
+    delay_sec: float | None = None,
+    sleep_fn=None,
+) -> list[dict]:
+    """Konfirmasi ulang 1x bila ada workflow yang STALE agar lonjakan indeks GitHub tidak memicu alarm palsu."""
+    stale_rows = [r for r in rows if r.get("verdict") != "OK"]
+    if not stale_rows:
+        return rows
+    delay = _resolve_recheck_delay(delay_sec)
+    if delay > 0:
+        (sleep_fn or SLEEPER)(delay)
+    now2 = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    for row in stale_rows:
+        age2 = latest_success_age_minutes(row["workflow"], now2, run=run)
+        row["age_min_recheck"] = age2
+        row["rechecked"] = True
+        row["age_min"] = age2
+        evaluate([row])
+    return rows
+
+
+def _fmt_age(val: float | None) -> str:
+    return "belum pernah sukses" if val is None else f"{val:.1f} mnt"
 
 
 def render_table(rows: list[dict]) -> str:
@@ -153,7 +208,10 @@ def render_table(rows: list[dict]) -> str:
         "|---|---|---|---|---|",
     ]
     for r in rows:
-        age = "belum pernah sukses" if r["age_min"] is None else f"{r['age_min']:.1f} mnt"
+        if r.get("rechecked"):
+            age = f"{_fmt_age(r.get('age_min_first'))} -> {_fmt_age(r.get('age_min_recheck'))}"
+        else:
+            age = _fmt_age(r["age_min"])
         lines.append(
             f"| `{r['workflow']}` | {r['cadence_min']} mnt | {age} | {r['threshold_min']} mnt | {r['verdict']} |"
         )
@@ -293,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         print("MAINTENANCE_MODE=true — watchdog melewati alert & fallback dispatch.")
         return 0
 
-    rows = collect_rows(now)
+    rows = recheck_stale_rows(collect_rows(now))
     table = render_table(rows)
     print(table)
 
