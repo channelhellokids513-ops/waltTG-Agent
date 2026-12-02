@@ -227,3 +227,17 @@ def pin_oauth_persistence_env(monkeypatch):
     for key, value in _OAUTH_PERSIST_ENV.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def drawdown_guard_clear(request, monkeypatch: pytest.MonkeyPatch):
+    """
+    Prasyarat eksplisit: pengaman drawdown TIDAK terpicu (kondisi normal).
+
+    Produksi fail-closed bila ledger Closed_Positions tidak terbaca, dan test tidak punya sheet,
+    sehingga tanpa fixture ini setiap test jalur entry akan terblokir. Test pengaman itu sendiri
+    (tests/test_drawdown_guard.py) dikecualikan dan menguji fungsi aslinya.
+    """
+    if request.module.__name__.endswith("test_drawdown_guard"):
+        return
+    monkeypatch.setattr(walt_bot, "check_drawdown_guard", lambda *a, **kw: (False, "OK"))

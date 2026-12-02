@@ -4095,6 +4095,26 @@ def realized_drawdown(trades: list[dict], since_yyyymmdd: int) -> tuple[float, f
     return cum, peak, peak - cum
 
 
+def max_realized_drawdown(trades: list[dict], since_yyyymmdd: int) -> float:
+    """Drawdown TERBESAR yang pernah terjadi sejak tanggal reset (bukan hanya saat ini).
+
+    Inilah sumber kelengketan pengaman: begitu jalur PnL pernah menembus batas, hasil fungsi ini
+    tetap >= batas walau rugi kemudian pulih - dihitung ulang dari ledger, tanpa bergantung cache.
+    """
+    since = str(int(since_yyyymmdd))
+    since_key = f"{since[:4]}-{since[4:6]}-{since[6:8]}"
+    rows = sorted(
+        (t for t in trades if t.get("ts") and t["ts"].strftime("%Y-%m-%d") >= since_key),
+        key=lambda t: t["ts"],
+    )
+    cum = peak = worst = 0.0
+    for t in rows:
+        cum += float(t["pnl"])
+        peak = max(peak, cum)
+        worst = max(worst, peak - cum)
+    return worst
+
+
 def check_drawdown_guard(
     regime_path: str = "logs/market_regime.json",
     trades: Optional[list[dict]] = None,
@@ -4125,16 +4145,19 @@ def check_drawdown_guard(
             log.warning(f"Drawdown guard: ledger tidak terbaca ({type(exc).__name__}): {exc}")
             trades = None
     if trades is None:
+        # Fail-closed: tanpa ledger tidak ada bukti drawdown masih di bawah batas. Entry dijeda
+        # (posisi terbuka tetap dijaga risk monitor); siklus berikut mencoba lagi.
         if g.get("tripped"):
             return True, "pengaman drawdown aktif (status tersimpan; ledger tidak terbaca)"
-        return False, "OK (ledger tidak terbaca)"
+        return True, "pengaman drawdown: ledger tidak terbaca -> entry dijeda siklus ini (fail-closed)"
 
     cum, peak, dd = realized_drawdown(trades, DRAWDOWN_SINCE_YYYYMMDD)
-    g.update({"net": round(cum, 4), "peak": round(peak, 4), "drawdown": round(dd, 4)})
-    if g.get("tripped") or dd >= limit:
+    worst = max_realized_drawdown(trades, DRAWDOWN_SINCE_YYYYMMDD)
+    g.update({"net": round(cum, 4), "peak": round(peak, 4), "drawdown": round(dd, 4), "worst": round(worst, 4)})
+    if g.get("tripped") or worst >= limit:
         g["tripped"] = True
         reason = (
-            f"pengaman drawdown aktif: rugi ${dd:.2f} dari puncak >= batas ${limit:.2f} "
+            f"pengaman drawdown aktif: rugi terbesar ${worst:.2f} dari puncak >= batas ${limit:.2f} "
             f"({MAX_DRAWDOWN_PCT*100:.0f}% x ${RISK_CAPITAL_USD:.0f}); entry baru berhenti sampai "
             f"drawdown_since_yyyymmdd digeser"
         )
@@ -4143,7 +4166,7 @@ def check_drawdown_guard(
             try:
                 send_telegram(
                     "🛑 *PENGAMAN DRAWDOWN AKTIF*\n"
-                    f"Rugi terealisasi dari puncak `${dd:.2f}` (batas `${limit:.2f}`).\n"
+                    f"Rugi terealisasi dari puncak `${worst:.2f}` (batas `${limit:.2f}`).\n"
                     "Entry baru dihentikan. Posisi terbuka tetap dijaga risk monitor.\n"
                     "Evaluasi dulu, lalu geser `drawdown_since_yyyymmdd` untuk melanjutkan."
                 )
