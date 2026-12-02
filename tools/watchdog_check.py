@@ -286,7 +286,7 @@ def latest_run_age_minutes(workflow: str, now: datetime, run=None) -> float | No
     """Usia run TERBARU apa pun statusnya (bukan hanya `success`).
 
     Dipakai untuk menentukan apakah watchdog masih HIDUP (sudah berjalan belum), bukan apakah
-    ia hijau. Run yang gagal tapi baru saja jalan tetap bukti Kehidupan; run sukses berumur 7 jam
+    ia hijau. Run yang gagal tapi baru saja jalan tetap bukti kehidupan; run sukses berumur 7 jam
     bukan.
     """
     runs = _gh_json(
