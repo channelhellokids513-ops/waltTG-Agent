@@ -133,6 +133,30 @@ def get_effective_max_slots(available_balance: float, cap: Optional[int] = None)
     return min(get_dynamic_max_slots(available_balance), max(1, int(eff_cap)))
 
 
+def is_volatile_asset(asset: str, atr_24h_pct: Optional[float] = None) -> bool:
+    """Volatil = di HIGH_VOL_ASSETS, di luar whitelist (Engine 2 universe 'all'), atau ATR >= ambang."""
+    a = str(asset or "").upper()
+    if VOLATILE_MARGIN_MULT >= 1.0 or not a:
+        return False
+    if a in HIGH_VOL_ASSETS or a not in ALLOWED_ASSETS:
+        return True
+    return atr_24h_pct is not None and float(atr_24h_pct) >= VOLATILE_ATR_PCT
+
+
+def _below_floor_reason(asset: str, verdict_mult: float) -> str:
+    if float(verdict_mult) < 1.0:
+        return "HALF di bawah floor exchange"
+    return "aset volatil: conviction kurang untuk floor exchange"
+
+
+def _entry_atr_for_sizing(asset: str) -> Optional[float]:
+    """ATR hanya diambil bila menentukan klasifikasi (hemat panggilan jaringan)."""
+    a = str(asset or "").upper()
+    if VOLATILE_MARGIN_MULT >= 1.0 or a in HIGH_VOL_ASSETS or a not in ALLOWED_ASSETS:
+        return None
+    return _estimate_live_atr_24h_pct(a)
+
+
 def calculate_dynamic_margin(
     available_balance: float,
     active_slots: int = 0,
@@ -141,6 +165,7 @@ def calculate_dynamic_margin(
     research: Optional[Any] = None,
     verdict_mult: float = 1.0,
     total_equity: Optional[float] = None,
+    atr_24h_pct: Optional[float] = None,
 ) -> float:
     """
     Kalkulasi ukuran margin per posisi berbasis Auto-Compounding & Conviction Sizing:
@@ -190,6 +215,11 @@ def calculate_dynamic_margin(
         base_asset = getattr(opp, "base_asset", "")
         if base_asset in SAFE_HAVEN_ASSETS:
             mult *= 1.15
+        volatile = is_volatile_asset(base_asset, atr_24h_pct)
+        if volatile:
+            mult *= VOLATILE_MARGIN_MULT
+    else:
+        volatile = False
 
     if research:
         score = getattr(research, "final_score", 0.0)
@@ -208,7 +238,7 @@ def calculate_dynamic_margin(
     final_margin = min(sized_margin, single_position_cap)
 
     # E1: HALF yang benar-benar HALF — jika setelah multiplier < floor $2.50, JANGAN dinaikkan ke floor
-    if float(verdict_mult) < 1.0 and round(final_margin, 2) < DEFAULT_MARGIN:
+    if (float(verdict_mult) < 1.0 or volatile) and round(final_margin, 2) < DEFAULT_MARGIN:
         return 0.0
 
     return max(DEFAULT_MARGIN, round(final_margin, 2))
@@ -237,6 +267,12 @@ MAX_ENTRIES_PER_DAY = 8         # E4: maks 8 entry total per 24 jam
 DAILY_LOSS_LIMIT_PCT = 0.05     # E4: circuit breaker penurunan ekuitas harian >= 5%
 EXPECTED_HOLD_HOURS = 24.0      # E5: asumsi hold time (jam) untuk gerbang funding vs fee
 MAX_SLOTS_CAP = 15              # Batas atas slot posisi terbuka dari STRATEGY_CONFIG_JSON
+# P2 (evaluasi 2026-12-02): SL terbesar datang dari aset volatil (MON, ZEC, LIT, VVV) yang diberi
+# ukuran sama dengan bluechip. Aset volatil kena pengali margin < 1 dan, seperti HALF, TIDAK
+# dinaikkan ke floor $2.50 -> praktis hanya masuk bila conviction (funding/konsensus) tinggi.
+VOLATILE_ATR_PCT = 0.06         # ATR 24 jam >= 6% -> volatil
+VOLATILE_MARGIN_MULT = 0.6      # 1.0 = nonaktif
+HIGH_VOL_ASSETS = {"MON", "LIT", "VVV"}  # whitelist yang terbukti volatil walau ATR tak tersedia
 
 try:
     from strategy_config import load_strategy_config as _load_strategy_config
@@ -252,6 +288,8 @@ try:
     DAILY_LOSS_LIMIT_PCT = float(_rt_cfg.get("daily_loss_limit_pct", DAILY_LOSS_LIMIT_PCT))
     EXPECTED_HOLD_HOURS = float(_rt_cfg.get("expected_hold_hours", EXPECTED_HOLD_HOURS))
     MAX_SLOTS_CAP = max(1, min(15, int(_rt_cfg.get("max_slots_cap", MAX_SLOTS_CAP))))
+    VOLATILE_ATR_PCT = float(_rt_cfg.get("volatile_atr_pct", VOLATILE_ATR_PCT))
+    VOLATILE_MARGIN_MULT = float(_rt_cfg.get("volatile_margin_mult", VOLATILE_MARGIN_MULT))
 except Exception as _cfg_exc:
     logging.getLogger("walt-bot").warning(
         f"Gagal memuat konfigurasi strategi bersama ({_cfg_exc}); fallback ke DEFAULT_STRATEGY_CONFIG."
@@ -4140,6 +4178,33 @@ def _fetch_recorded_closed_ids(csv_path: str = "logs/closed_history.csv") -> set
     return recorded
 
 
+def _snap_exit_to_autoclose_trigger(
+    side: str,
+    mark: float,
+    tp: Optional[float],
+    sl: Optional[float],
+    entry_price: float,
+) -> Optional[tuple[float, str]]:
+    """Ganti mark-saat-deteksi dengan harga pemicu auto-close bila mark SUDAH melewati pemicu itu.
+
+    Endpoint closed (17 kunci) tidak memuat harga keluar maupun realized PnL, jadi fill riil tidak
+    bisa diambil. Order auto-close bursa terisi di sekitar trigger-nya, sedangkan mark diambil sampai
+    10 menit kemudian dan bisa melenceng jauh (MON/ZEC). Bila mark sudah lewat pemicu, kaki mana yang
+    kena tidak ambigu → trigger adalah estimasi terdekat ke fill. Bila mark kembali ke antara TP dan
+    SL, kaki yang kena tidak bisa dipastikan → tetap mark (None).
+    """
+    long = str(side).lower() == "long"
+    for trig in (tp, sl):
+        price = _parse_sane_exit_price(trig, entry_price) if trig else None
+        if price is None:
+            continue
+        is_tp = trig is tp
+        crossed = (mark >= price) if (long == is_tp) else (mark <= price)
+        if crossed:
+            return price, "autoclose_trigger"
+    return None
+
+
 def _infer_close_reason_from_price(
     side: str,
     entry_price: float,
@@ -4435,6 +4500,11 @@ def _detect_and_log_exchange_closes(
                         if proxy_exit is not None:
                             exit_price = proxy_exit
                             exit_source = "mark_at_detection"
+                            snapped = _snap_exit_to_autoclose_trigger(
+                                side, proxy_exit, prev_info.get("tp"), prev_info.get("sl"), entry_price
+                            )
+                            if snapped is not None:
+                                exit_price, exit_source = snapped
                     except Exception as exc:
                         log.debug(
                             f"Gagal fetch latest_rate proksi close {asset} ({type(exc).__name__}): {exc}"
@@ -4478,6 +4548,8 @@ def _detect_and_log_exchange_closes(
                 )
             if exit_source == "mark_at_detection" and "[exit≈mark@deteksi]" not in reason:
                 reason = f"{reason} [exit≈mark@deteksi]"
+            elif exit_source == "autoclose_trigger" and "[exit=trigger]" not in reason:
+                reason = f"{reason} [exit=trigger]"
 
             try:
                 log_close(
@@ -5590,12 +5662,14 @@ def scan_with_research(
                     research=research,
                     verdict_mult=mult,
                     total_equity=total_equity,
+                    atr_24h_pct=_entry_atr_for_sizing(asset),
                 )
                 if margin < DEFAULT_MARGIN:
-                    log.info(f"  SKIP {asset}: HALF di bawah floor exchange")
+                    skip_msg = _below_floor_reason(asset, mult)
+                    log.info(f"  SKIP {asset}: {skip_msg}")
                     executions.append({
                         "asset": asset, "side": opp.side, "leverage": MAX_LEVERAGE, "verdict": "SKIP",
-                        "reason": "HALF di bawah floor exchange",
+                        "reason": skip_msg,
                     })
                     continue
 
@@ -6151,12 +6225,14 @@ def market_execute(
             research=research,
             verdict_mult=mult,
             total_equity=total_equity,
+            atr_24h_pct=_entry_atr_for_sizing(opp.base_asset),
         )
         if margin < DEFAULT_MARGIN:
-            log.info(f"  SKIP {opp.base_asset}: HALF di bawah floor exchange")
+            skip_msg = _below_floor_reason(opp.base_asset, mult)
+            log.info(f"  SKIP {opp.base_asset}: {skip_msg}")
             executions.append({
                 "asset": opp.base_asset, "side": opp.side, "leverage": MAX_LEVERAGE, "verdict": "SKIP",
-                "reason": "HALF di bawah floor exchange",
+                "reason": skip_msg,
             })
             continue
 

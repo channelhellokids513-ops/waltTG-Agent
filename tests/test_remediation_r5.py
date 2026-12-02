@@ -111,7 +111,8 @@ def test_r5_2_exchange_close_uses_17_key_payload_and_live_mark_at_detection(
 
     client = MagicMock()
     client.list_positions.return_value = {"positions": [cp]}
-    client.latest_rate.return_value = {"rate": "102.6"}
+    # Mark kembali ke ANTARA SL (98.5) dan TP (102.5): kaki yang kena ambigu -> tetap mark.
+    client.latest_rate.return_value = {"rate": "101.6"}
 
     _, events = walt_bot._detect_and_log_exchange_closes(
         client,
@@ -123,8 +124,8 @@ def test_r5_2_exchange_close_uses_17_key_payload_and_live_mark_at_detection(
     assert len(events) == 1
     assert len(captured_closes) == 1
     c = captured_closes[0]
-    assert c["exit_price"] == pytest.approx(102.6, abs=1e-4)
-    assert c["pnl_quote"] == pytest.approx((102.6 - 100.0) * 0.05, abs=1e-6)
+    assert c["exit_price"] == pytest.approx(101.6, abs=1e-4)
+    assert c["pnl_quote"] == pytest.approx((101.6 - 100.0) * 0.05, abs=1e-6)
     assert c["exit_source"] == "mark_at_detection"
     assert "mark@deteksi" in c["reason"]
 
