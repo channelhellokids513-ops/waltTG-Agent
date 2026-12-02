@@ -68,6 +68,7 @@ DEFAULT_STRATEGY_CONFIG: dict[str, Any] = {
     "risk_capital_usd": 200.0,
     "max_drawdown_pct": 0.15,          # 15% x $200 = $30 rugi dari puncak -> stop entry
     "drawdown_since_yyyymmdd": 20261203,
+    "capital_stage_a_yyyymmdd": 0,     # 0 = masih Tahap 0 (~$20); YYYYMMDD = tanggal mulai Tahap A ($100)
 }
 
 # Batasan aman agar perubahan dari Telegram tidak merusak proteksi modal
@@ -97,6 +98,7 @@ STRATEGY_PARAM_SPECS: dict[str, dict[str, Any]] = {
     "risk_capital_usd": {"type": "float", "min": 10.0, "max": 200.0, "desc": "Modal acuan pengaman drawdown (USD)"},
     "max_drawdown_pct": {"type": "float", "min": 0.05, "max": 0.25, "desc": "Rugi terealisasi dari puncak (x modal acuan) yang menghentikan entry baru"},
     "drawdown_since_yyyymmdd": {"type": "int", "min": 20260101, "max": 20991231, "desc": "Tanggal mulai hitung drawdown (YYYYMMDD); geser untuk reset setelah evaluasi"},
+    "capital_stage_a_yyyymmdd": {"type": "int", "min": 0, "max": 20991231, "desc": "Tanggal mulai tahap modal A $100 (YYYYMMDD; 0 = belum mulai)"},
 }
 
 
@@ -132,6 +134,12 @@ def validate_strategy_dict(raw: dict[str, Any], strict: bool = False) -> dict[st
                 ival = int(val)
                 if not (spec["min"] <= ival <= spec["max"]):
                     raise ValueError(f"Nilai {k}={ival} di luar batas [{spec['min']}, {spec['max']}]")
+                if k == "capital_stage_a_yyyymmdd" and ival != 0:
+                    if ival < 20260101:
+                        raise ValueError(f"Nilai {k}={ival} harus 0 atau YYYYMMDD >= 20260101")
+                    datetime.strptime(str(ival), "%Y%m%d")
+                elif k == "drawdown_since_yyyymmdd":
+                    datetime.strptime(str(ival), "%Y%m%d")
                 validated[k] = ival
             elif ptype == "bool":
                 if isinstance(val, bool):

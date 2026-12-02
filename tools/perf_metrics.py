@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 # Sumber exit yang layak untuk gerbang edge. Fill riil + `autoclose_trigger` (keputusan pemilik
@@ -25,6 +25,12 @@ REALIZED_SOURCES = frozenset({
 })
 EDGE_MIN_TRADES = 50
 EDGE_MIN_PF_EX_TOP = 1.2
+CAPITAL_STAGE_0_USD = 20.0
+CAPITAL_STAGE_A_USD = 100.0
+CAPITAL_STAGE_B_USD = 200.0
+STAGE_A_NET_WINDOW_DAYS = 28
+STAGE_B_MIN_DAYS = 21
+STAGE_B_MAX_DRAWDOWN_PCT = 0.10
 
 
 def _reconfigure_stdout() -> None:
@@ -147,6 +153,190 @@ def edge_gate(trades: list[dict]) -> dict:
     return {"passed": not reasons, "reasons": reasons, "top_asset": top, "realized": s_all, "ex_top": s_ex}
 
 
+def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_yyyymmdd(val: Any) -> Optional[datetime]:
+    try:
+        ival = int(val or 0)
+    except (TypeError, ValueError):
+        return None
+    if ival <= 0:
+        return None
+    try:
+        return datetime.strptime(str(ival), "%Y%m%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _realized_stats_since(trades: list[dict], since_yyyymmdd: int) -> tuple[float, float]:
+    """Kembalikan (net_kumulatif, max_drawdown_dari_puncak) sejak tanggal YYYYMMDD."""
+    since_dt = _parse_yyyymmdd(since_yyyymmdd)
+    if since_dt is None:
+        return 0.0, 0.0
+    since_key = since_dt.strftime("%Y-%m-%d")
+    rows = []
+    for t in trades:
+        ts = _to_utc(t.get("ts"))
+        if ts is not None and ts.strftime("%Y-%m-%d") >= since_key:
+            rows.append((ts, float(t.get("pnl") or 0.0)))
+    rows.sort(key=lambda item: item[0])
+    cum = peak = worst = 0.0
+    for _ts, pnl in rows:
+        cum += pnl
+        peak = max(peak, cum)
+        worst = max(worst, peak - cum)
+    return cum, worst
+
+
+def _load_strategy_cfg(cfg: Optional[dict] = None) -> dict[str, Any]:
+    if cfg is not None:
+        return dict(cfg)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import strategy_config as sc  # noqa: E402
+
+    return sc.load_strategy_config()
+
+
+def capital_readiness(
+    trades: list[dict],
+    cfg: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Evaluasi syarat kenaikan modal bertahap ($20 -> $100 -> $200 batas akhir)."""
+    active_cfg = _load_strategy_cfg(cfg)
+    now_utc = _to_utc(now) or datetime.now(timezone.utc)
+
+    risk_capital = float(active_cfg.get("risk_capital_usd", 200.0))
+    max_dd_pct = float(active_cfg.get("max_drawdown_pct", 0.15))
+    dd_since = int(active_cfg.get("drawdown_since_yyyymmdd", 20261203) or 20261203)
+    stage_a_yyyymmdd = int(active_cfg.get("capital_stage_a_yyyymmdd", 0) or 0)
+
+    g = edge_gate(trades)
+    edge_ok = bool(g["passed"])
+    dd_limit = max_dd_pct * risk_capital
+    _net_reset, worst_dd_reset = _realized_stats_since(trades, dd_since)
+    dd_guard_ok = worst_dd_reset < dd_limit
+
+    cutoff_28d = now_utc - timedelta(days=STAGE_A_NET_WINDOW_DAYS)
+    net_28d = sum(
+        float(t.get("pnl") or 0.0)
+        for t in trades
+        if (ts := _to_utc(t.get("ts"))) is not None and ts >= cutoff_28d
+    )
+    net_28d_ok = net_28d > 0.0
+    stage_a_ready = edge_ok and dd_guard_ok and net_28d_ok
+
+    stage_a_dt = _parse_yyyymmdd(stage_a_yyyymmdd)
+    stage_a_started = stage_a_dt is not None
+    days_since_a = max(0, (now_utc.date() - stage_a_dt.date()).days) if stage_a_dt else 0
+    days_21_ok = stage_a_started and days_since_a >= STAGE_B_MIN_DAYS
+    net_since_a, dd_since_a = _realized_stats_since(trades, stage_a_yyyymmdd) if stage_a_started else (0.0, 0.0)
+    net_since_a_ok = stage_a_started and net_since_a > 0.0
+    dd_since_a_limit = STAGE_B_MAX_DRAWDOWN_PCT * CAPITAL_STAGE_A_USD
+    dd_since_a_ok = stage_a_started and dd_since_a < dd_since_a_limit
+    stage_b_ready = stage_a_ready and days_21_ok and net_since_a_ok and dd_since_a_ok
+
+    current_stage = "A" if stage_a_started else "0"
+    current_capital = CAPITAL_STAGE_A_USD if stage_a_started else CAPITAL_STAGE_0_USD
+    pf_ex = g["ex_top"]["pf"]
+    pf_lbl = "inf" if pf_ex == float("inf") else f"{pf_ex:.2f}"
+
+    checks_a = [
+        {
+            "label": f"Gerbang edge ({g['realized']['n']}/{EDGE_MIN_TRADES} trade, exp=${g['realized']['expectancy']:+.4f}, PF_ex={pf_lbl})",
+            "passed": edge_ok,
+        },
+        {
+            "label": f"Pengaman drawdown sejak {dd_since} (maks ${worst_dd_reset:.2f} < ${dd_limit:.2f})",
+            "passed": dd_guard_ok,
+        },
+        {
+            "label": f"Net {STAGE_A_NET_WINDOW_DAYS} hari terakhir > $0 (${net_28d:+.2f})",
+            "passed": net_28d_ok,
+        },
+    ]
+    checks_b = checks_a + [
+        {
+            "label": f"Durasi Tahap A >= {STAGE_B_MIN_DAYS} hari ({days_since_a} hari)",
+            "passed": days_21_ok,
+        },
+        {
+            "label": f"Net sejak Tahap A > $0 (${net_since_a:+.2f})",
+            "passed": net_since_a_ok,
+        },
+        {
+            "label": f"Drawdown sejak Tahap A < {STAGE_B_MAX_DRAWDOWN_PCT*100:.0f}% (${dd_since_a:.2f} < ${dd_since_a_limit:.2f})",
+            "passed": dd_since_a_ok,
+        },
+    ]
+    active_checks = checks_b if stage_a_started else checks_a
+
+    if not edge_ok:
+        if g["realized"]["n"] < EDGE_MIN_TRADES:
+            rec = f"Belum setor: {g['realized']['n']}/{EDGE_MIN_TRADES} trade terukur."
+        elif g["realized"]["expectancy"] <= 0:
+            rec = f"Belum setor: expectancy terukur ${g['realized']['expectancy']:+.4f} (perlu > $0)."
+        else:
+            rec = f"Belum setor: PF tanpa {g['top_asset'] or '-'} baru {pf_lbl} (perlu > {EDGE_MIN_PF_EX_TOP:.1f})."
+    elif not dd_guard_ok:
+        rec = f"Belum setor: pengaman drawdown pernah terpicu (${worst_dd_reset:.2f} >= ${dd_limit:.2f})."
+    elif not net_28d_ok:
+        rec = f"Belum setor: net {STAGE_A_NET_WINDOW_DAYS} hari terakhir ${net_28d:+.2f} (perlu > $0)."
+    elif not stage_a_started:
+        rec = "Siap setor ke Tahap A ($100): seluruh syarat Tahap A terpenuhi."
+    elif not days_21_ok:
+        rec = f"Belum naik ke Tahap B: baru {days_since_a}/{STAGE_B_MIN_DAYS} hari di Tahap A."
+    elif not net_since_a_ok:
+        rec = f"Belum naik ke Tahap B: net sejak Tahap A ${net_since_a:+.2f} (perlu > $0)."
+    elif not dd_since_a_ok:
+        rec = f"Belum naik ke Tahap B: drawdown Tahap A ${dd_since_a:.2f} >= ${dd_since_a_limit:.2f}."
+    else:
+        rec = "Siap setor ke Tahap B ($200, batas akhir): seluruh syarat terpenuhi."
+
+    return {
+        "current_stage": current_stage,
+        "current_capital_usd": current_capital,
+        "target_stage": "B" if stage_a_started else "A",
+        "target_capital_usd": CAPITAL_STAGE_B_USD if stage_a_started else CAPITAL_STAGE_A_USD,
+        "stage_a_ready": stage_a_ready,
+        "stage_b_ready": stage_b_ready,
+        "edge_ok": edge_ok,
+        "dd_guard_ok": dd_guard_ok,
+        "net_28d_ok": net_28d_ok,
+        "net_28d": net_28d,
+        "days_since_a": days_since_a,
+        "days_21_ok": days_21_ok,
+        "net_since_a": net_since_a,
+        "net_since_a_ok": net_since_a_ok,
+        "dd_since_a": dd_since_a,
+        "dd_since_a_ok": dd_since_a_ok,
+        "checks": active_checks,
+        "recommendation": rec,
+        "projection_line": "Proyeksi batas akhir $200: 3%/bulan ≈ $6/bulan, 5%/bulan ≈ $10/bulan.",
+    }
+
+
+def format_capital_readiness_lines(readiness: dict[str, Any], markdown: bool = False) -> list[str]:
+    stage_lbl = f"Tahap {readiness['current_stage']} (~${readiness['current_capital_usd']:.0f})" if readiness["current_stage"] == "0" else f"Tahap A (${readiness['current_capital_usd']:.0f})"
+    next_lbl = f"Tahap {readiness['target_stage']} (${readiness['target_capital_usd']:.0f})"
+    header = f"*Kesiapan modal ({stage_lbl} -> {next_lbl})*" if markdown else f"-- Kesiapan modal ({stage_lbl} -> {next_lbl}) --"
+    lines = [header]
+    for chk in readiness["checks"]:
+        mark = "✓" if chk["passed"] else "✗"
+        lines.append(f"  {mark} {chk['label']}")
+    lines.append(readiness["recommendation"])
+    lines.append(readiness["projection_line"])
+    return lines
+
+
 def _line(label: str, s: dict) -> str:
     pf = "inf" if s["pf"] == float("inf") else f"{s['pf']:.2f}"
     return (
@@ -156,7 +346,12 @@ def _line(label: str, s: dict) -> str:
     )
 
 
-def report(trades: list[dict], legacy: int) -> str:
+def report(
+    trades: list[dict],
+    legacy: int,
+    cfg: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> str:
     out = [f"trades_dengan_pnl={len(trades)} legacy_excluded={legacy}", _line("SEMUA", stats(trades))]
     for day in sorted({t["ts"].date() for t in trades if t["ts"]}):
         out.append(_line(str(day), stats(t for t in trades if t["ts"] and t["ts"].date() == day)))
@@ -185,6 +380,8 @@ def report(trades: list[dict], legacy: int) -> str:
         f"\n-- gerbang edge (fill riil + trigger) -- {'LULUS' if g['passed'] else 'BELUM'}"
         f" top_asset={g['top_asset']} {'; '.join(g['reasons'])}"
     )
+    out.append("")
+    out.extend(format_capital_readiness_lines(capital_readiness(trades, cfg=cfg, now=now), markdown=False))
     out.append("\n-- semua trade (urut waktu) --")
     for t in sorted(trades, key=lambda x: x["ts"].replace(tzinfo=None) if x["ts"] else datetime.min):
         ts = t["ts"].strftime("%m-%d %H:%M") if t["ts"] else "?"
@@ -195,10 +392,14 @@ def report(trades: list[dict], legacy: int) -> str:
     return "\n".join(out)
 
 
-def telegram_summary(trades: list[dict], legacy: int, last_days: int = 7) -> str:
-    """Ringkasan pendek untuk Telegram: total, N hari terakhir, progres gerbang edge."""
-    from datetime import timedelta
-
+def telegram_summary(
+    trades: list[dict],
+    legacy: int,
+    last_days: int = 7,
+    cfg: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Ringkasan pendek untuk Telegram: total, N hari terakhir, progres gerbang edge, kesiapan modal."""
     s_all = stats(trades)
     dated = [t for t in trades if t["ts"]]
     recent: list[dict] = []
@@ -219,6 +420,7 @@ def telegram_summary(trades: list[dict], legacy: int, last_days: int = 7) -> str
         f"expectancy=${g['realized']['expectancy']:+.4f}, PF tanpa {g['top_asset'] or '-'}={pf_ex}",
         f"(baris warisan dikeluarkan: {legacy})",
     ]
+    lines.extend(format_capital_readiness_lines(capital_readiness(trades, cfg=cfg, now=now), markdown=True))
     return "\n".join(lines)
 
 
