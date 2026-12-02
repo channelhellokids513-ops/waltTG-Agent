@@ -62,6 +62,12 @@ DEFAULT_STRATEGY_CONFIG: dict[str, Any] = {
     # P2 (2026-12-02): tier aset volatil — pengali margin, tidak dinaikkan ke floor $2.50.
     "volatile_atr_pct": 0.06,        # ATR 24 jam >= 6% -> volatil
     "volatile_margin_mult": 0.85,    # 1.0 = nonaktif (0.6 memblokir hampir semua; XTEN +$0.68 adalah aset volatil)
+    # Pengaman drawdown dari puncak (2026-12-03, modal maksimal pemilik $200). Dihitung dari PnL
+    # TEREALISASI di ledger sejak tanggal reset -> kebal setoran/penarikan. Sekali aktif, entry baru
+    # berhenti sampai pemilik menggeser tanggal reset (= keputusan sadar setelah evaluasi).
+    "risk_capital_usd": 200.0,
+    "max_drawdown_pct": 0.15,          # 15% x $200 = $30 rugi dari puncak -> stop entry
+    "drawdown_since_yyyymmdd": 20261203,
 }
 
 # Batasan aman agar perubahan dari Telegram tidak merusak proteksi modal
@@ -88,6 +94,9 @@ STRATEGY_PARAM_SPECS: dict[str, dict[str, Any]] = {
     "stock_forecast_max_signals": {"type": "int", "min": 1, "max": 10, "desc": "Jumlah maksimum sinyal dip-buy saham AS yang diproses per siklus"},
     "volatile_atr_pct": {"type": "float", "min": 0.02, "max": 0.30, "desc": "ATR 24 jam minimum agar aset dianggap volatil (0.06 = 6%)"},
     "volatile_margin_mult": {"type": "float", "min": 0.3, "max": 1.0, "desc": "Pengali margin aset volatil; di bawah floor $2.50 -> SKIP (1.0 = nonaktif)"},
+    "risk_capital_usd": {"type": "float", "min": 10.0, "max": 100000.0, "desc": "Modal acuan pengaman drawdown (USD)"},
+    "max_drawdown_pct": {"type": "float", "min": 0.05, "max": 0.50, "desc": "Rugi terealisasi dari puncak (x modal acuan) yang menghentikan entry baru"},
+    "drawdown_since_yyyymmdd": {"type": "int", "min": 20260101, "max": 20991231, "desc": "Tanggal mulai hitung drawdown (YYYYMMDD); geser untuk reset setelah evaluasi"},
 }
 
 
