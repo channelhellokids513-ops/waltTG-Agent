@@ -5367,6 +5367,28 @@ def daily_scan(client: WaltClient, now_utc: Optional[datetime] = None) -> dict:
 # SCAN WITH RESEARCH — daily scan + Qwen/Gemini analysis + Instant Auto-Execution
 # =============================================================================
 
+_SENSITIVE_REASON_PATTERNS = (
+    re.compile(r"https?://script\.google\.com/macros/s/\S+", re.IGNORECASE),
+    re.compile(r"https?://docs\.google\.com/spreadsheets/d/\S+", re.IGNORECASE),
+    re.compile(r"\bBearer\s+\S+", re.IGNORECASE),
+    re.compile(r"\bsk-\S{8,}"),
+    re.compile(r"\bAIza\S{10,}"),
+    re.compile(r"\b(?:token|api_key|secret|password)=\S+", re.IGNORECASE),
+)
+
+
+def _format_execution_reason(reason: Any, max_len: int = 200) -> str:
+    """Normalisasi, redaksi data sensitif, potong, dan escape alasan SKIP/FAILED/ERROR untuk Telegram Markdown."""
+    cleaned = " ".join(str(reason or "").split())
+    if not cleaned:
+        return "(tidak tercatat)"
+    for rx in _SENSITIVE_REASON_PATTERNS:
+        cleaned = rx.sub("[REDACTED]", cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return md_escape(cleaned)
+
+
 def format_summary_telegram(
     summary: dict,
     researches: dict[str, Research],
@@ -5447,7 +5469,7 @@ def format_summary_telegram(
             badge = "✅ [EXECUTED]"
         elif ex and ex.get("verdict") == "DRY_RUN":
             badge = "🧪 [DRY RUN]"
-        elif ex and ex.get("verdict") == "SKIP" and "posisi sudah" in ex.get("reason", ""):
+        elif ex and ex.get("verdict") == "SKIP" and "posisi sudah" in (ex.get("reason") or ""):
             badge = "⏭️ [SKIP - AKTIF]"
         elif ex and ex.get("verdict") in ("SKIP", "FAILED", "ERROR"):
             badge = f"⚠️ [{ex.get('verdict')}]"
@@ -5468,8 +5490,11 @@ def format_summary_telegram(
             lines.append(f"   ⚡ Order: Margin `${ex.get('margin', 0):.2f}` (lev 2x){order_str}")
             if ex.get("tp") and ex.get("sl"):
                 lines.append(f"   🎯 TP: `${ex['tp']:.4f}` | 🛡️ SL: `${ex['sl']:.4f}`")
-        elif ex and ex.get("verdict") == "SKIP" and "posisi sudah" in ex.get("reason", ""):
+        elif ex and ex.get("verdict") == "SKIP" and "posisi sudah" in (ex.get("reason") or ""):
             lines.append(f"   ℹ️ _Posisi untuk kontrak ini sudah terbuka di akun._")
+        elif ex and ex.get("verdict") in ("SKIP", "FAILED", "ERROR"):
+            ex_verdict = ex.get("verdict")
+            lines.append(f"   ℹ️ Alasan {ex_verdict}: {_format_execution_reason(ex.get('reason'))}")
 
         if research:
             days = research.days_to_earnings
