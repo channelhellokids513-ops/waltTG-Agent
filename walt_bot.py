@@ -5602,9 +5602,11 @@ def scan_with_research(
     )
 
     qwen = QwenClient() if os.getenv("DASHSCOPE_API_KEY") else None
+    dashscope_only = _lr.is_dashscope_only_swarm() and qwen is not None
     gemini = (
         GeminiClient()
-        if (research_mode == "oak_single" or not use_glm_routing or qwen is None)
+        if not dashscope_only
+        and (research_mode == "oak_single" or not use_glm_routing or qwen is None)
         and (os.getenv("DASHSCOPE_API_GEMINI_KEY") or os.getenv("GEMINI_API_KEY"))
         else None
     )
