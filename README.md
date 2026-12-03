@@ -476,6 +476,21 @@ gcloud scheduler jobs create http walt-market-execute \
 
 ---
 
+## Tooling dataset Asisten (terpisah dari bot trading)
+
+Enam skrip berikut di folder `tools/` dipakai untuk menyiapkan, menerjemahkan, mengaudit, dan mengevaluasi dataset SFT **"Asisten Riset Pasar Saham"** dan **tidak dipakai** oleh bot trading maupun workflow produksi:
+
+- `tools/import_hf_stock_qa.py` — mengimpor dataset Q&A saham dari Hugging Face menjadi baris tervalidasi untuk tab `Data Training Model Chat`.
+- `tools/translate_hf_stock_qa.py` — menerjemahkan baris Q&A ke Bahasa Indonesia secara bertahap dengan cache lokal.
+- `tools/push_rows_to_sheet.py` — mengirim baris training hasil validasi ke Google Sheet lewat Service Account (ID sheet dari `--spreadsheet-id` atau `GOOGLE_SHEET_ID`).
+- `tools/verify_hf_import.py` — memverifikasi kesesuaian baris di Google Sheet terhadap hasil ekspor lokal (read-only).
+- `tools/export_messages_jsonl.py` — mengekstrak dan men-dedupe kolom `Messages JSONL` menjadi file `.jsonl` siap fine-tuning.
+- `tools/eval_asisten.py` — harness evaluasi deterministik & rubrik untuk output asisten.
+
+Direktori `data/` (cache mentah, hasil terjemahan, JSON/CSV training, dan file kredensial service account lokal) bersifat lokal saja dan diabaikan penuh di `.gitignore` — jangan pernah di-commit ke repository.
+
+---
+
 ## 💰 Biaya Infrastruktur: 100% Zero-Cost
 
 | Layanan Cloud | Batas Kuota Gratis Bulanan | Penggunaan Bot Kami | Biaya |

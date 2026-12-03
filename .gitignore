@@ -3,8 +3,7 @@ __pycache__/
 .env
 *.env
 *.env.*
-data/gcp_service_account.json
-data/*service_account*.json
+data/
 .venv/
 venv/
 .pytest_cache/
