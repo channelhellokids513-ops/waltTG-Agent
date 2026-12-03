@@ -10,6 +10,7 @@ Aturan data (lihat evaluasi 2026-12-02):
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from collections import defaultdict
@@ -31,6 +32,7 @@ CAPITAL_STAGE_B_USD = 200.0
 STAGE_A_NET_WINDOW_DAYS = 28
 STAGE_B_MIN_DAYS = 21
 STAGE_B_MAX_DRAWDOWN_PCT = 0.10
+SAMPLING_BASELINE_DATE = "2026-12-03"
 
 
 def _reconfigure_stdout() -> None:
@@ -159,6 +161,31 @@ def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def parse_since(value: Optional[str]) -> Optional[datetime]:
+    """Parse tanggal batas `YYYY-MM-DD` menjadi midnight UTC."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.strptime(raw, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"Format --since tidak valid ({value!r}); gunakan YYYY-MM-DD.") from exc
+    return dt.replace(tzinfo=timezone.utc)
+
+
+def filter_trades_since(trades: list[dict], since_dt: Optional[datetime]) -> list[dict]:
+    """Kembalikan subset trade dengan timestamp UTC >= since_dt."""
+    since_utc = _to_utc(since_dt)
+    if since_utc is None:
+        return list(trades)
+    return [
+        t for t in trades
+        if (ts := _to_utc(t.get("ts"))) is not None and ts >= since_utc
+    ]
 
 
 def _parse_yyyymmdd(val: Any) -> Optional[datetime]:
@@ -346,16 +373,7 @@ def _line(label: str, s: dict) -> str:
     )
 
 
-def report(
-    trades: list[dict],
-    legacy: int,
-    cfg: Optional[dict] = None,
-    now: Optional[datetime] = None,
-) -> str:
-    out = [f"trades_dengan_pnl={len(trades)} legacy_excluded={legacy}", _line("SEMUA", stats(trades))]
-    for day in sorted({t["ts"].date() for t in trades if t["ts"]}):
-        out.append(_line(str(day), stats(t for t in trades if t["ts"] and t["ts"].date() == day)))
-
+def _append_group_breakdown(out: list[str], trades: list[dict], keys: tuple[str, ...]) -> None:
     groups: dict[str, dict[str, list]] = {
         "engine": defaultdict(list), "sumber exit": defaultdict(list), "alasan close": defaultdict(list),
     }
@@ -363,25 +381,76 @@ def report(
         groups["engine"][t.get("engine", "?")].append(t)
         groups["sumber exit"][t["src"]].append(t)
         groups["alasan close"][t["reason"][:48]].append(t)
-    for title, g in groups.items():
+    for title in keys:
+        g = groups[title]
         out.append(f"\n-- per {title} --")
         for key, items in sorted(g.items(), key=lambda kv: -len(kv[1])):
             out.append(_line(key, stats(items)))
 
-    out.append("\n-- per aset --")
-    by_asset: dict[str, list] = defaultdict(list)
-    for t in trades:
-        by_asset[t["asset"]].append(t)
-    for asset, items in sorted(by_asset.items(), key=lambda kv: sum(t["pnl"] for t in kv[1])):
-        out.append(f"{asset}: n={len(items)} net=${sum(t['pnl'] for t in items):+.4f}")
 
-    g = edge_gate(trades)
-    out.append(
-        f"\n-- gerbang edge (fill riil + trigger) -- {'LULUS' if g['passed'] else 'BELUM'}"
-        f" top_asset={g['top_asset']} {'; '.join(g['reasons'])}"
-    )
-    out.append("")
-    out.extend(format_capital_readiness_lines(capital_readiness(trades, cfg=cfg, now=now), markdown=False))
+def report(
+    trades: list[dict],
+    legacy: int,
+    cfg: Optional[dict] = None,
+    now: Optional[datetime] = None,
+    since: Optional[str] = None,
+) -> str:
+    since_dt = parse_since(since)
+    if since_dt is None:
+        out = [f"trades_dengan_pnl={len(trades)} legacy_excluded={legacy}", _line("SEMUA", stats(trades))]
+        for day in sorted({t["ts"].date() for t in trades if t["ts"]}):
+            out.append(_line(str(day), stats(t for t in trades if t["ts"] and t["ts"].date() == day)))
+
+        _append_group_breakdown(out, trades, ("engine", "sumber exit", "alasan close"))
+
+        out.append("\n-- per aset --")
+        by_asset: dict[str, list] = defaultdict(list)
+        for t in trades:
+            by_asset[t["asset"]].append(t)
+        for asset, items in sorted(by_asset.items(), key=lambda kv: sum(t["pnl"] for t in kv[1])):
+            out.append(f"{asset}: n={len(items)} net=${sum(t['pnl'] for t in items):+.4f}")
+
+        g = edge_gate(trades)
+        out.append(
+            f"\n-- gerbang edge (fill riil + trigger) -- {'LULUS' if g['passed'] else 'BELUM'}"
+            f" top_asset={g['top_asset']} {'; '.join(g['reasons'])}"
+        )
+        out.append("")
+        out.extend(format_capital_readiness_lines(capital_readiness(trades, cfg=cfg, now=now), markdown=False))
+    else:
+        since_trades = filter_trades_since(trades, since_dt)
+        out = [
+            f"trades_dengan_pnl={len(trades)} legacy_excluded={legacy} "
+            f"baseline_since={since} trades_since_baseline={len(since_trades)}",
+            "\n-- Semua data --",
+            _line("SEMUA", stats(trades)),
+        ]
+        for day in sorted({t["ts"].date() for t in trades if t["ts"]}):
+            out.append(_line(str(day), stats(t for t in trades if t["ts"] and t["ts"].date() == day)))
+
+        _append_group_breakdown(out, trades, ("engine", "sumber exit", "alasan close"))
+
+        out.append("\n-- per aset --")
+        by_asset: dict[str, list] = defaultdict(list)
+        for t in trades:
+            by_asset[t["asset"]].append(t)
+        for asset, items in sorted(by_asset.items(), key=lambda kv: sum(t["pnl"] for t in kv[1])):
+            out.append(f"{asset}: n={len(items)} net=${sum(t['pnl'] for t in items):+.4f}")
+
+        out.append(f"\n-- Sejak baseline sampling ({since}) --")
+        out.append(_line(f"SEJAK {since}", stats(since_trades)))
+        _append_group_breakdown(out, since_trades, ("engine", "sumber exit"))
+
+        g = edge_gate(since_trades)
+        out.append(
+            f"\n-- gerbang edge (fill riil + trigger, sejak {since}) -- {'LULUS' if g['passed'] else 'BELUM'}"
+            f" top_asset={g['top_asset']} {'; '.join(g['reasons'])}"
+        )
+        out.append("")
+        out.extend(
+            format_capital_readiness_lines(capital_readiness(since_trades, cfg=cfg, now=now), markdown=False)
+        )
+
     out.append("\n-- semua trade (urut waktu) --")
     for t in sorted(trades, key=lambda x: x["ts"].replace(tzinfo=None) if x["ts"] else datetime.min):
         ts = t["ts"].strftime("%m-%d %H:%M") if t["ts"] else "?"
@@ -392,14 +461,22 @@ def report(
     return "\n".join(out)
 
 
+def _format_summary_stat_line(prefix: str, s: dict) -> str:
+    if s["pf"] != float("inf"):
+        return f"{prefix}: n={s['n']} WR={s['wr']*100:.0f}% net=${s['net']:+.2f} PF={s['pf']:.2f}"
+    return f"{prefix}: n={s['n']} net=${s['net']:+.2f}"
+
+
 def telegram_summary(
     trades: list[dict],
     legacy: int,
     last_days: int = 7,
     cfg: Optional[dict] = None,
     now: Optional[datetime] = None,
+    since: Optional[str] = None,
 ) -> str:
-    """Ringkasan pendek untuk Telegram: total, N hari terakhir, progres gerbang edge, kesiapan modal."""
+    """Ringkasan pendek untuk Telegram: total, N hari terakhir, opsional baseline, progres gerbang edge, kesiapan modal."""
+    since_dt = parse_since(since)
     s_all = stats(trades)
     dated = [t for t in trades if t["ts"]]
     recent: list[dict] = []
@@ -408,19 +485,31 @@ def telegram_summary(
         cutoff = last - timedelta(days=last_days)
         recent = [t for t in dated if t["ts"] >= cutoff]
     s_rec = stats(recent)
-    g = edge_gate(trades)
+
+    eval_trades = filter_trades_since(trades, since_dt) if since_dt is not None else trades
+    g = edge_gate(eval_trades)
     pf_ex = "inf" if g["ex_top"]["pf"] == float("inf") else f"{g['ex_top']['pf']:.2f}"
     status = "LULUS" if g["passed"] else "BELUM"
+    total_label = "Semua data" if since_dt is not None else "Total"
+
     lines = [
         "📊 *Walt — Laporan Kinerja Harian*",
-        f"Total: n={s_all['n']} WR={s_all['wr']*100:.0f}% net=${s_all['net']:+.2f} PF={s_all['pf']:.2f}"
-        if s_all["pf"] != float("inf") else f"Total: n={s_all['n']} net=${s_all['net']:+.2f}",
+        _format_summary_stat_line(total_label, s_all),
         f"{last_days} hari: n={s_rec['n']} WR={s_rec['wr']*100:.0f}% net=${s_rec['net']:+.2f}",
-        f"Gerbang edge: *{status}* — {g['realized']['n']}/{EDGE_MIN_TRADES} trade terukur, "
+    ]
+    if since_dt is not None:
+        s_since = stats(eval_trades)
+        lines.append(_format_summary_stat_line(f"Sejak baseline ({since})", s_since))
+        gate_label = f"Gerbang edge (sejak {since})"
+    else:
+        gate_label = "Gerbang edge"
+
+    lines.extend([
+        f"{gate_label}: *{status}* — {g['realized']['n']}/{EDGE_MIN_TRADES} trade terukur, "
         f"expectancy=${g['realized']['expectancy']:+.4f}, PF tanpa {g['top_asset'] or '-'}={pf_ex}",
         f"(baris warisan dikeluarkan: {legacy})",
-    ]
-    lines.extend(format_capital_readiness_lines(capital_readiness(trades, cfg=cfg, now=now), markdown=True))
+    ])
+    lines.extend(format_capital_readiness_lines(capital_readiness(eval_trades, cfg=cfg, now=now), markdown=True))
     return "\n".join(lines)
 
 
@@ -436,9 +525,25 @@ def _load_env() -> None:
                 os.environ.setdefault("GOOGLE_SHEET_ID", val.strip().strip("\"'"))
 
 
-def main() -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     _reconfigure_stdout()
     _load_env()
+    parser = argparse.ArgumentParser(description="Metrik kinerja dari tab Closed_Positions (read-only).")
+    parser.add_argument("--telegram", action="store_true", help="kirim ringkasan ke Telegram")
+    parser.add_argument("--since", default=None, help="filter blok sampling sejak YYYY-MM-DD (UTC)")
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help=f"pakai tanggal baseline sampling bawaan ({SAMPLING_BASELINE_DATE})",
+    )
+    args = parser.parse_args(argv)
+    since = args.since or (SAMPLING_BASELINE_DATE if args.baseline else None)
+    try:
+        parse_since(since)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import sheet_logger  # noqa: E402
 
@@ -447,11 +552,11 @@ def main() -> int:
     if not rows:
         return 1
     trades, legacy = parse_trades(rows)
-    print(report(trades, legacy))
-    if "--telegram" in sys.argv:
+    print(report(trades, legacy, since=since))
+    if args.telegram:
         from notifier import send_telegram  # noqa: E402
 
-        send_telegram(telegram_summary(trades, legacy))
+        send_telegram(telegram_summary(trades, legacy, since=since))
     return 0
 
 
