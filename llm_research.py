@@ -107,17 +107,27 @@ for _c in (MODEL_AGG_CLASSAI, MODEL_AGG_CLASSAI_FALLBACK):
         CLASSAI_AGGREGATOR_CHAIN.append(_c)
 
 
+def is_dashscope_only_swarm() -> bool:
+    """Aktifkan seluruh AI Swarm (V1..V4 + Aggregator) khusus melalui DashScope tanpa ClassAI."""
+    return os.getenv("DASHSCOPE_ONLY_SWARM", "false").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
 def should_use_glm_for_secondary_voters(
     opportunity_count: int = 0,
     is_idle: Optional[bool] = None,
 ) -> bool:
     """
-    Tentukan apakah Voter 3 & Voter 4 dialihkan ke GLM DashScope:
+    Tentukan apakah Voter 3 & Voter 4 dialihkan ke jalur DashScope:
+    - Jika `DASHSCOPE_ONLY_SWARM=true`: selalu True agar seluruh swarm lewat DashScope.
     - Default (`MULTI_OPP_GLM_FALLBACK=false`): V3 (`minimax-m3`) & V4 (`claude-haiku-5.5`)
       via ClassAI Router selalu aktif agar keragaman 3-vendor tetap terjaga.
     - Jika `MULTI_OPP_GLM_FALLBACK=true`: saat banyak peluang (`opportunity_count > 1` & tidak Idle),
-      alihkan V3 & V4 ke GLM via DashScope (`glm-5.2-fast-preview` & `glm-5.3-prime`).
+      alihkan V3 & V4 ke jalur DashScope (`DASHSCOPE_MODEL_V3_GLM` & `DASHSCOPE_MODEL_V4_GLM`).
     """
+    if is_dashscope_only_swarm():
+        return True
     burst_fallback = os.getenv("MULTI_OPP_GLM_FALLBACK", "false").strip().lower() in (
         "1", "true", "yes", "on"
     )
@@ -138,7 +148,7 @@ AGGREGATOR_CALL_TIMEOUT_SEC = 35.0
 AGGREGATOR_TOTAL_BUDGET_SEC = 75.0
 V2_PRIMARY_TIMEOUT_SEC = 25.0
 V2_FALLBACK_TIMEOUT_SEC = 20.0
-_DASHSCOPE_SEMAPHORE = threading.Semaphore(2)
+_DASHSCOPE_SEMAPHORE = threading.Semaphore(4)
 _V2_TIMED_OUT_MODELS: set[str] = set()
 
 RESEARCH_MODE_ENV = "RESEARCH_MODE"
@@ -296,6 +306,9 @@ class QwenClient:
             timeout=60.0,
         )
 
+    def _is_token_plan(self) -> bool:
+        return "token-plan" in (self.base_url or "").lower()
+
     def chat_json(
         self,
         messages: list[dict],
@@ -306,8 +319,8 @@ class QwenClient:
         target_model = model or self.model
         is_real_http = isinstance(self.client, httpx.Client)
         active_model = target_model
-        if is_real_http and active_model == MODEL_V2:
-            if active_model in _V2_TIMED_OUT_MODELS and MODEL_V1 and MODEL_V1 != MODEL_V2:
+        if is_real_http and active_model == MODEL_V2 and MODEL_V1 != MODEL_V2:
+            if active_model in _V2_TIMED_OUT_MODELS and MODEL_V1:
                 active_model = MODEL_V1
                 timeout = float(timeout) if timeout is not None else V2_FALLBACK_TIMEOUT_SEC
             else:
@@ -363,7 +376,7 @@ class QwenClient:
                 try:
                     return _post_and_parse(payload)
                 except httpx.TimeoutException:
-                    if is_real_http and MODEL_V1 != "qwen-plus":
+                    if is_real_http and MODEL_V1 != "qwen-plus" and not self._is_token_plan():
                         log.info("DashScope %s timeout -> fallback cepat ke qwen-plus...", MODEL_V1)
                         payload["model"] = "qwen-plus"
                         return _post_and_parse(payload)
@@ -1424,7 +1437,13 @@ def run_single_deep_analyst(
             log.warning(f"Single Deep Analyst ClassAI {candidate} {ticker}: {last_error}")
 
     if qwen is not None:
-        for candidate in SINGLE_ANALYST_DASHSCOPE_FALLBACK:
+        is_tp = is_dashscope_only_swarm() or getattr(qwen, "_is_token_plan", lambda: False)()
+        ds_chain = (
+            list(dict.fromkeys(m for m in (MODEL_AGGREGATOR, MODEL_V1, MODEL_V2) if m))
+            if is_tp
+            else SINGLE_ANALYST_DASHSCOPE_FALLBACK
+        )
+        for candidate in ds_chain:
             rem = deadline - time.monotonic()
             if rem <= 4.0:
                 last_error = "budget waktu Single Deep Analyst habis"
@@ -1479,6 +1498,7 @@ def research_stock(
     active_mode = (mode or get_research_mode()).strip().lower()
     if active_mode not in ("oak_single", "swarm"):
         active_mode = "oak_single"
+    dashscope_only = is_dashscope_only_swarm()
 
     strategy_context = _build_strategy_context_block(
         ticker,
@@ -1564,7 +1584,7 @@ def research_stock(
                 oak_context_block=oak_block,
             )
 
-        if gemini is None and (os.getenv("DASHSCOPE_API_GEMINI_KEY") or os.getenv("GEMINI_API_KEY")):
+        if not dashscope_only and gemini is None and (os.getenv("DASHSCOPE_API_GEMINI_KEY") or os.getenv("GEMINI_API_KEY")):
             try:
                 gemini = GeminiClient()
             except Exception as e:
@@ -1576,7 +1596,7 @@ def research_stock(
                 log.warning(f"Inisialisasi Qwen (fallback Single Analyst) gagal: {e}")
 
         agg_result = run_single_deep_analyst(
-            ticker, headlines, strategy_context, gemini=gemini, qwen=qwen
+            ticker, headlines, strategy_context, gemini=None if dashscope_only else gemini, qwen=qwen
         )
         if not agg_result:
             return Research(
@@ -1666,7 +1686,9 @@ def research_stock(
             log.warning(f"Inisialisasi Qwen gagal: {e}")
 
     # Gemini hanya diinisialisasi & digunakan saat kondisi Idle (atau fallback bila DashScope tidak tersedia)
-    if (not use_glm or qwen is None) and gemini is None and (
+    if dashscope_only and qwen is not None:
+        gemini = None
+    elif (not use_glm or qwen is None) and gemini is None and (
         os.getenv("DASHSCOPE_API_GEMINI_KEY") or os.getenv("GEMINI_API_KEY")
     ):
         try:
@@ -1674,7 +1696,7 @@ def research_stock(
         except Exception as e:
             log.warning(f"Inisialisasi Gemini gagal: {e}")
 
-    active_secondary = "glm" if (use_glm and qwen is not None) else "gemini"
+    active_secondary = "glm" if ((use_glm or dashscope_only) and qwen is not None) else "gemini"
     log.info(
         f"🧠 [AI ROUTING] {ticker}: secondary_provider={active_secondary.upper()} "
         f"(opportunity_count={opportunity_count}, is_idle={is_idle})"
@@ -1751,14 +1773,15 @@ def research_stock(
     # 2. Pre-processing Varians & Konsensus P1-P7
     pre_analysis = analyze_voter_variance(voter_verdicts)
 
-    # 3. Meta-Aggregator Sintesis (prioritas ClassAI claude-opus-5.5/gpt-6.1-sol -> cadangan DashScope)
+    # 3. Meta-Aggregator Sintesis (prioritas ClassAI -> cadangan DashScope; saat dashscope_only langsung DashScope)
+    use_ds_only = dashscope_only and qwen is not None
     agg_result = run_meta_aggregator(
         qwen,
         ticker,
         voter_verdicts,
         pre_analysis,
-        gemini=gemini if active_secondary != "glm" else None,
-        prefer_classai=True,
+        gemini=None if (use_ds_only or active_secondary == "glm") else gemini,
+        prefer_classai=not use_ds_only,
     )
 
     final_score = float(agg_result.get("final_score", 0.0))
