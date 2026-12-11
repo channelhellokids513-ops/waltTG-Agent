@@ -6,6 +6,11 @@ from unittest.mock import MagicMock
 import pytest
 
 import walt_bot
+from llm_research import Research
+
+
+def _healthy_research(asset):
+    return Research(asset, None, "neutral", "", 0.5, "", consensus="STRONG", vendor_alignment="both_agree")
 
 
 @pytest.mark.parametrize(
@@ -59,7 +64,12 @@ def test_market_execute_skips_us_stocks_outside_hours_but_runs_commodities(monke
     monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **kw: True)
 
     research_calls = []
-    monkeypatch.setattr(walt_bot, "research_stock", lambda asset, **kw: research_calls.append(asset))
+
+    def fake_research(asset, **kw):
+        research_calls.append(asset)
+        return _healthy_research(asset)
+
+    monkeypatch.setattr(walt_bot, "research_stock", fake_research)
 
     opened_assets = []
 
@@ -70,7 +80,7 @@ def test_market_execute_skips_us_stocks_outside_hours_but_runs_commodities(monke
     monkeypatch.setattr(walt_bot, "open_position", fake_open)
 
     import sheet_logger
-    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {})
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"XAU": _healthy_research("XAU")})
     monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 1})
 
     client = MagicMock()
@@ -112,6 +122,8 @@ def test_market_execute_skips_us_stocks_outside_hours_but_runs_commodities(monke
 
 
 def test_scan_with_research_skips_us_stocks_outside_hours_keeps_crypto(monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(walt_bot, "QwenClient", lambda: object())
     monkeypatch.delenv("US_STOCK_HOURS_ONLY", raising=False)
     monkeypatch.setattr(walt_bot, "has_enough_job_time", lambda *a, **kw: True)
     monkeypatch.setattr(walt_bot, "_update_regime_state", lambda *a, **kw: ("GEAR_1_CONSERVATIVE_120M", 120, "ok"))
@@ -125,7 +137,12 @@ def test_scan_with_research_skips_us_stocks_outside_hours_keeps_crypto(monkeypat
     monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **kw: True)
 
     research_calls = []
-    monkeypatch.setattr(walt_bot, "research_stock", lambda asset, **kw: research_calls.append(asset))
+
+    def fake_research(asset, **kw):
+        research_calls.append(asset)
+        return _healthy_research(asset)
+
+    monkeypatch.setattr(walt_bot, "research_stock", fake_research)
 
     opened_assets = []
 

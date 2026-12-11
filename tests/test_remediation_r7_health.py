@@ -124,6 +124,17 @@ def test_register_mengagregasi_empat_aset_menjadi_satu_peringatan_per_sumber(mon
     assert walt_bot.input_meta_snapshot() == {}
 
 
+def test_voter_summary_menghitung_aset_bukan_jumlah_voter(monkeypatch, caplog):
+    monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **k: None)
+    for asset in ("BTC", "ETH", "XRP"):
+        walt_bot.record_research_health(asset, _research(asset, failures=["V1", "V2", "V3", "V4"]))
+    with caplog.at_level(logging.WARNING, logger="walt_bot"):
+        snap = walt_bot.flush_input_health()
+    assert snap["input.voter_swarm"]["failed"] == 12
+    assert "[input.voter_swarm] 3/3 item gagal (100%)" in caplog.text
+    assert "400%" not in caplog.text
+
+
 def test_kegagalan_tunggal_dilaporkan_tanpa_alert(monkeypatch, caplog):
     alerts: list[str] = []
     monkeypatch.setattr(walt_bot, "send_telegram", lambda msg, *a, **k: alerts.append(msg))

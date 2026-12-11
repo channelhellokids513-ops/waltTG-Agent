@@ -204,7 +204,7 @@ class _OpenClient:
         return {
             "ok": True,
             "confirmationToken": "tok_open",
-            "action": {"request": {"autoClose": {"takeProfit": {}, "stopLoss": {}}}},
+            "action": {"request": {"autoClose": {"takeProfit": {}, "stopLoss": {"priceQuote": str(sl)}}}},
         }
 
     def execute(self, token):
@@ -219,6 +219,10 @@ class _OpenClient:
     def preview_auto_close(self, contract_id, tp=None, sl=None):
         self.auto_close_calls.append({"contract_id": contract_id, "tp": tp, "sl": sl})
         return {"ok": True, "confirmationToken": "tok_ac"}
+
+    def list_positions(self, statuses=None):
+        # Baseline pra-execute untuk rekonsiliasi hasil execute.
+        return {"positions": []}
 
 
 def _forecast_opp() -> Opportunity:
@@ -245,14 +249,19 @@ def test_open_position_menggeser_tp_sl_ke_harga_fill(monkeypatch):
 
 
 def test_open_position_tidak_menggeser_bila_drift_kecil(monkeypatch):
+    """Drift kecil = tidak ada reanchor level. Stop tetap DIKONFIRMASI lewat auto_close_set:
+    `autoClose` di preview hanyalah niat order, bukan bukti stop terpasang di bursa."""
     monkeypatch.setattr(walt_bot, "has_enough_job_time", lambda _m: True)
     monkeypatch.setattr(walt_bot.time, "sleep", lambda *_a, **_k: None)
     client = _OpenClient(fill=100.02)  # 2 bps < ambang 15 bps
     res = walt_bot.open_position(client, _forecast_opp(), margin=2.5, leverage=2,
                                  resolved=(2.5, 100.0))
     assert res is not None
-    assert client.auto_close_calls == []
-    assert client.execute_tokens == ["tok_open"]
+    assert res["stop_confirmed"] is True
+    # Satu panggilan konfirmasi, dengan level TP/SL keputusan (bukan reanchor).
+    assert len(client.auto_close_calls) == 1
+    assert client.auto_close_calls[0]["sl"] == pytest.approx(97.0)
+    assert client.execute_tokens == ["tok_open", "tok_ac"]
 
 
 # ---------------------------------------------------------------------------

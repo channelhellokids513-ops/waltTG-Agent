@@ -42,6 +42,9 @@ MAX_ATTEMPTS = 3
 def check_gates() -> list[str]:
     """Kembalikan daftar alasan penolakan; kosong = boleh jalan."""
     reasons: list[str] = []
+    import walt_bot
+    if walt_bot.entry_paused():
+        reasons.append("ENTRY_PAUSED - order baru dilarang")
     if os.environ.get("SLIPPAGE_PROBE_CONFIRM", "").strip() != CONFIRM_PHRASE:
         reasons.append("SLIPPAGE_PROBE_CONFIRM != 'saya-ersetuju-order-nyata'")
     if os.environ.get("SLIPPAGE_PROBE_REAL_ORDER", "").strip() != "YA_ORDER_NYATA":
@@ -254,6 +257,9 @@ def main() -> int:
             return 1
         if not walt_bot.has_enough_job_time(2.0):
             print("Sisa waktu job tidak cukup aman untuk execute - berhenti sebelum order.")
+            return 1
+        if walt_bot.entry_paused():
+            print("ENTRY_PAUSED - order baru dibatalkan sebelum execute.")
             return 1
         opened = client.execute(preview["confirmationToken"])
     else:

@@ -266,6 +266,8 @@ def dispatch_enabled_for(workflow: str) -> bool:
     """
     if workflow == "risk-monitor.yml":
         return True
+    if (os.environ.get("ENTRY_PAUSED") or "").strip().lower() not in ("", "false", "0", "no", "off"):
+        return False
     return (os.environ.get("WALT_WATCHDOG_DISPATCH_ENTRY") or "").strip().lower() in ("1", "true", "yes", "on")
 
 

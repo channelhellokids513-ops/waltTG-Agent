@@ -13,11 +13,29 @@ from walt_bot import Opportunity, Position, evaluate_and_apply_position_risk
 
 def _make_mock_client() -> MagicMock:
     client = MagicMock()
-    client.preview_order.return_value = {"ok": True, "confirmationToken": "tok_open"}
+    client.preview_order.side_effect = lambda *a, **kw: {
+        "ok": True, "confirmationToken": "tok_open",
+        "action": {"request": {"autoClose": {"stopLoss": {"priceQuote": str(kw["sl"])}}}},
+    }
     client.preview_auto_close.return_value = {"ok": True, "confirmationToken": "tok_ac"}
     client.preview_close.return_value = {"ok": True, "confirmationToken": "tok_close"}
     client.execute.return_value = {"ok": True, "order": {"order_id": "ord_e2_1"}}
     return client
+
+
+def _healthy_research(asset: str) -> llm_research.Research:
+    return llm_research.Research(
+        ticker=asset,
+        days_to_earnings=None,
+        news_sentiment="neutral",
+        narrative="No significant directional catalyst identified.",
+        confidence=0.70,
+        fetched_at=datetime.now(timezone.utc).isoformat(),
+        consensus="STRONG",
+        overall_consensus_level="STRONG",
+        vendor_alignment="aligned",
+        final_score=0.05,
+    )
 
 
 def _flat_candles(n: int = 120, base: float = 100.0) -> list[dict]:
@@ -137,25 +155,8 @@ def test_crypto_execute_opens_engine2_trade_and_saves_meta(monkeypatch):
     monkeypatch.setattr(walt_bot, "crypto_research_set", lambda *a, **kw: {"SOL"})
 
     import sheet_logger
-    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {})
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"SOL": _healthy_research("SOL")})
     monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 1})
-
-    monkeypatch.setattr(
-        walt_bot,
-        "research_stock",
-        lambda asset, **kw: llm_research.Research(
-            ticker=asset,
-            days_to_earnings=None,
-            news_sentiment="neutral",
-            narrative="Netral",
-            confidence=0.70,
-            fetched_at=datetime.now(timezone.utc).isoformat(),
-            consensus="STRONG",
-            overall_consensus_level="STRONG",
-            vendor_alignment="aligned",
-            final_score=0.05,
-        ),
-    )
 
     import price_forecast as pf_mod
     monkeypatch.setattr(
@@ -211,6 +212,22 @@ def test_crypto_execute_opens_engine2_trade_and_saves_meta(monkeypatch):
     assert "22" in meta
     assert meta["22"]["setup"] == "V5_4H_REJ_COMFORT"
     assert meta["22"]["max_hold_hours"] == 72.0
+
+
+@pytest.mark.parametrize("research", [None, llm_research.Research(
+    ticker="SOL", days_to_earnings=None, news_sentiment="unknown", narrative="",
+    confidence=0.0, fetched_at="", consensus="NO_DATA",
+)])
+def test_engine2_skips_unavailable_research(research):
+    opp = Opportunity(
+        contract_id=22, base_asset="SOL", funding_daily=0.0008,
+        volume_24h=30_000_000.0, max_leverage=2, side="short",
+        signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
+    )
+    verdict, reason, multiplier = walt_bot.decide_go_nogo(opp, research)
+    assert verdict == "SKIP"
+    assert "riset" in reason
+    assert multiplier == 0.0
 
 
 def test_crypto_execute_respects_kill_switch_off(monkeypatch):
@@ -624,7 +641,7 @@ def test_crypto_execute_and_daily_scan_support_all_vs_tier1_universe(monkeypatch
     monkeypatch.setattr(walt_bot, "record_entry_execution", lambda *a, **kw: None)
     monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **kw: True)
     monkeypatch.setattr(sheet_logger, "get_closed_funding_current_month", lambda **kw: 0.0)
-    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {})
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"HYPE": _healthy_research("HYPE")})
     monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 1})
     monkeypatch.setattr(sheet_logger, "gravity_diagnostics", lambda asset: {k: "" for k in sheet_logger.MG_COLUMNS})
 

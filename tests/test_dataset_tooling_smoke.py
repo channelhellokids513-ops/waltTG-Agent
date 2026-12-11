@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
-import subprocess
+import runpy
 import sys
 from pathlib import Path
 
@@ -33,18 +33,16 @@ def test_dataset_tool_import_safe(script_name: str, monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize("script_name", DATASET_TOOLS)
-def test_dataset_tool_help_cli(script_name: str, tmp_path: Path) -> None:
+def test_dataset_tool_help_cli(script_name: str, tmp_path: Path, monkeypatch, capsys) -> None:
     script_path = REPO_ROOT / "tools" / script_name
-    proc = subprocess.run(
-        [sys.executable, str(script_path), "--help"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    output = (proc.stdout or "") + (proc.stderr or "")
-    assert proc.returncode == 0, f"{script_name} --help gagal ({proc.returncode}): {output}"
-    assert "usage:" in output.lower(), f"{script_name} --help tidak menampilkan usage: {output}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(script_path), "--help"])
+    monkeypatch.syspath_prepend(str(script_path.parent))
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(script_path), run_name="__main__")
+    output = capsys.readouterr()
+    assert exc.value.code == 0, f"{script_name} --help gagal: {output}"
+    assert "usage:" in (output.out + output.err).lower()
 
 
 def test_push_rows_to_sheet_no_hardcoded_sheet_id(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -151,6 +151,76 @@ def update_github_secret(repo: str, secret_name: str, secret_value: str, pat: st
         return False
 
 
+ROTATION_MIRROR_VAR = "WALT_REFRESH_TOKEN_LATEST"
+
+
+def _var_headers(pat: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "walt-trading-bot",
+    }
+
+
+def publish_rotation_mirror(repo: str, refresh_token: str, pat: str) -> bool:
+    """Cerminkan refresh token hasil rotasi ke repository VARIABLE (bukan secret).
+
+    Alasan: Secret Actions dibekukan saat job start. Bila job lain merotasi token ketika job ini
+    masih mengantre di concurrency group, env kita berisi token yang sudah terbakar dan Walt
+    menjawab `invalid_grant` (bukti run 48804850946: daily-scan 14:40:44Z vs risk-monitor
+    14:40:22Z). Variable DAPAT dibaca kembali via API, sehingga job berikutnya bisa mewarisi
+    token segar. Secret tetap ditulis sebagai sumber otoritatif untuk job yang start belakangan.
+
+    Return False bila gagal — pemanggil TIDAK boleh menganggap token terbagi dengan aman.
+    """
+    if not (repo and pat and refresh_token):
+        return False
+    try:
+        payload = {"name": ROTATION_MIRROR_VAR, "value": refresh_token}
+        r = httpx.patch(
+            f"https://api.github.com/repos/{repo}/actions/variables/{ROTATION_MIRROR_VAR}",
+            headers=_var_headers(pat), json=payload, timeout=15.0,
+        )
+        if r.status_code in (200, 204):
+            return True
+        if r.status_code == 404:
+            r = httpx.post(f"https://api.github.com/repos/{repo}/actions/variables",
+                           headers=_var_headers(pat), json=payload, timeout=15.0)
+            return r.status_code in (200, 201)
+        log.warning(f"publish_rotation_mirror: HTTP {r.status_code}")
+        return False
+    except Exception as exc:
+        log.warning(f"publish_rotation_mirror gagal ({type(exc).__name__}): {str(exc)[:120]}")
+        return False
+
+
+def read_rotation_mirror() -> str | None:
+    """Baca token hasil rotasi terakhir dari Variable. None bila tak tersedia/terkonfigurasi."""
+    pat = (os.environ.get("GH_PAT") or os.environ.get("GH_PATH")
+           or os.environ.get("GITHUB_PAT") or os.environ.get("PAT") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not (pat and repo):
+        return None
+    try:
+        r = httpx.get(
+            f"https://api.github.com/repos/{repo}/actions/variables/{ROTATION_MIRROR_VAR}",
+            headers=_var_headers(pat), timeout=15.0,
+        )
+        if r.status_code != 200:
+            return None
+        value = (r.json() or {}).get("value") or ""
+        return value.strip() or None
+    except Exception:
+        return None
+
+
+def mirror_configured() -> bool:
+    return bool((os.environ.get("GH_PAT") or os.environ.get("GH_PATH")
+                 or os.environ.get("GITHUB_PAT") or os.environ.get("PAT") or "").strip()
+                and (os.environ.get("GITHUB_REPOSITORY") or "").strip())
+
+
 class TokenManager:
     def __init__(self, client_id: str | None = None, refresh_token: str | None = None):
         self.client_id = (client_id or os.environ.get("WALT_CLIENT_ID", "")).strip()
@@ -189,6 +259,28 @@ class TokenManager:
             snippet = _redact_oauth_snippet(e.response.text, limit=200)
             log.error(f"TokenManager._refresh HTTP {e.response.status_code}: {snippet}")
             if e.response.status_code == 400 and "invalid_grant" in (e.response.text or "").lower():
+                # Race antar-job: token di env kita sudah dibakar job lain yang memegang lock
+                # lebih dulu. Variable mirror berisi token hasil rotasi terakhir -> coba sekali.
+                fallback = read_rotation_mirror()
+                if fallback and fallback != self.refresh_token:
+                    log.warning(
+                        "TokenManager._refresh: token env basi, memakai token terbaru dari "
+                        f"{ROTATION_MIRROR_VAR} sekali."
+                    )
+                    self.refresh_token = fallback
+                    r = httpx.post(TOKEN_URL, data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": self.refresh_token,
+                        "client_id": self.client_id,
+                    }, timeout=30.0)
+                    if r.status_code < 400:
+                        return self._persist_rotation(r)
+                    snippet = _redact_oauth_snippet(r.text, limit=200)
+                    log.error(f"TokenManager._refresh (mirror) HTTP {r.status_code}: {snippet}")
+                    e = httpx.HTTPStatusError(
+                        f"mirror refresh failed: HTTP {r.status_code}",
+                        request=r.request, response=r,
+                    )
                 _notify_telegram_safe(
                     f"⚠️ *ALERT OAUTH {md_escape('invalid_grant')}*: refresh token Walt ditolak "
                     "(HTTP 400). "
@@ -203,6 +295,10 @@ class TokenManager:
                     "(MAINTENANCE_MODE=true → python setup_walt_oauth.py → perbarui 2 secret)."
                 )
             raise
+        return self._persist_rotation(r)
+
+    def _persist_rotation(self, r: httpx.Response) -> str:
+        """Parse respons OAuth sukses, simpan token baru, dan cerminkan hasil rotasinya."""
         try:
             data = r.json()
         except Exception as e:
@@ -247,6 +343,18 @@ class TokenManager:
                     "tetapi auto-update GitHub Secret gagal atau `GH_PAT` tidak tersedia. "
                     "Harap perbarui secret `WALT_REFRESH_TOKEN` secara manual!"
                 )
+
+            # 3. Cerminkan ke Variable yang BISA DIBACA. Job yang mengantre di concurrency
+            # group membawa secret yang dibekukan saat start; tanpa mirror ini mereka akan
+            # memakai token yang baru saja kita bakar -> `invalid_grant`.
+            if pat and repo:
+                if publish_rotation_mirror(repo, self.refresh_token, pat):
+                    log.info(f"TokenManager: token rotasi dicerminkan ke {ROTATION_MIRROR_VAR}.")
+                else:
+                    log.warning(
+                        f"TokenManager: gagal cerminkan {ROTATION_MIRROR_VAR}; job yang mengantre "
+                        "bisa gagal invalid_grant sampai secret ter-update."
+                    )
 
     def _update_local_env(self, new_token: str):
         env_path = env_file_path()
