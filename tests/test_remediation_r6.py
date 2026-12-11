@@ -660,13 +660,19 @@ def test_kedua_jalur_entry_memanggil_gerbang_dingin_sebelum_order(monkeypatch):
     """
     for fn_name in ("market_execute", "scan_with_research"):
         src = textwrap.dedent(inspect.getsource(getattr(walt_bot, fn_name)))
-        gate_at = src.find("check_cold_state_entry_gate(")
-        order_at = src.find("open_position(")
-        assert gate_at != -1, f"{fn_name} tidak lagi memanggil check_cold_state_entry_gate"
-        assert order_at != -1, f"{fn_name}: panggilan open_position tidak ditemukan (perlu ditinjau ulang)"
-        assert gate_at < order_at, f"{fn_name}: gerbang dingin harus sebelum order apa pun"
-        assert "_notify_cold_state_once(" in src[:order_at], f"{fn_name}: alert dingin harus di jalur gerbang"
-        assert "opps = []" in src[:order_at] or "raw_opps = []" in src[:order_at], (
+        import ast
+        tree = ast.parse(src)
+        calls = [(node.func.id, node.lineno) for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        gate_lines = [line for name, line in calls if name == "check_cold_state_entry_gate"]
+        order_lines = [line for name, line in calls if name == "open_position"]
+        alert_lines = [line for name, line in calls if name == "_notify_cold_state_once"]
+        assert gate_lines, f"{fn_name} tidak lagi memanggil check_cold_state_entry_gate"
+        assert order_lines, f"{fn_name}: panggilan open_position tidak ditemukan (perlu ditinjau ulang)"
+        assert max(gate_lines) < min(order_lines), f"{fn_name}: gerbang dingin harus sebelum order apa pun"
+        assert alert_lines and min(alert_lines) < min(order_lines), f"{fn_name}: alert dingin harus di jalur gerbang"
+        before_order = "\n".join(src.splitlines()[:min(order_lines) - 1])
+        assert "opps = []" in before_order or "raw_opps = []" in before_order, (
             f"{fn_name}: gerbang dingin harus benar-benar menghapus kandidat entry"
         )
 

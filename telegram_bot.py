@@ -319,9 +319,18 @@ class WaltTelegramBot:
         if not ok:
             self.auth.log_audit("ACCOUNT_LOCK_BLOCKED", tg_id, username=username,
                                 detail=f"{cmd} | {why}")
-            self.api.send_message(chat_id, f"⏳ Akun sedang dipakai proses lain (`{why}`). Coba lagi sebentar.")
+            self.api.send_message(chat_id, f"⏳ Lock akun tidak diperoleh (`{why}`). Perintah dibatalkan; periksa status lock dan konfigurasi GitHub.")
             return False
-        self._account_lock_held = why in ("acquired",)
+        if why == "disabled":
+            self.auth.log_audit("ACCOUNT_LOCK_DISABLED", tg_id, username=username, detail=cmd)
+            self.api.send_message(chat_id, "⚠️ ACCOUNT_LOCK dinonaktifkan secara eksplisit; perintah berjalan tanpa proteksi akun bersama.")
+            self._account_lock_held = False
+            return True
+        if why != "acquired":
+            self.auth.log_audit("ACCOUNT_LOCK_BLOCKED", tg_id, username=username, detail=f"{cmd} | {why}")
+            self.api.send_message(chat_id, f"⏳ Status lock tidak dikenal (`{why}`). Perintah dibatalkan.")
+            return False
+        self._account_lock_held = True
         return True
 
 
@@ -427,7 +436,10 @@ class WaltTelegramBot:
                 self._cmd_packs(tg_id, chat_id)
             elif data.startswith("confirm_close:"):
                 asset = data.split(":", 1)[1]
-                self._exec_close_asset(tg_id, chat_id, username, asset)
+                try:
+                    self._exec_close_asset(tg_id, chat_id, username, asset)
+                finally:
+                    self._release_account_lock()
             elif data == "cancel_close":
                 self.api.send_message(chat_id, "❎ Penutupan posisi dibatalkan.")
             return
@@ -447,9 +459,12 @@ class WaltTelegramBot:
         try:
             self._handle_text_inner(tg_id, chat_id, username, text)
         finally:
-            if self._account_lock_held:
-                account_lock.release("telegram")
-                self._account_lock_held = False
+            self._release_account_lock()
+
+    def _release_account_lock(self) -> None:
+        if self._account_lock_held:
+            self._account_lock_held = False
+            account_lock.release("telegram")
 
     def _handle_text_inner(self, tg_id: int, chat_id: int, username: str, text: str) -> None:
         text = (text or "").strip()

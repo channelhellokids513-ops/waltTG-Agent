@@ -41,6 +41,9 @@ def _mk(tmp_path, monkeypatch, runs=None, api_error=False, pat="pat-x", repo="o/
         return _Resp(runs if runs is not None else [])
 
     monkeypatch.setattr(tb.httpx, "get", fake_get)
+    monkeypatch.setattr(tb.account_lock, "peek", lambda: {"free": True, "holder": None})
+    monkeypatch.setattr(tb.account_lock, "acquire", lambda *args, **kwargs: (True, "acquired"))
+    monkeypatch.setattr(tb.account_lock, "release", lambda *args, **kwargs: None)
     auth = AuthManager(auth_file=tmp_path / "auth.json", audit_file=tmp_path / "audit.jsonl")
     api = MagicMock()
     bot = tb.WaltTelegramBot(api=api, auth=auth)
@@ -92,6 +95,19 @@ def test_finance_proceeds_when_queue_idle(tmp_path, monkeypatch):
 
     assert calls == [OWNER]
     assert not any("⏳" in c.args[1] for c in api.send_message.call_args_list)
+
+
+def test_account_lock_failure_blocks_idle_run(tmp_path, monkeypatch):
+    bot, api, auth = _mk(tmp_path, monkeypatch, runs=[])
+    calls = []
+    monkeypatch.setattr(tb.account_lock, "acquire", lambda *args, **kwargs: (False, "unavailable"))
+    monkeypatch.setattr(tb.WaltTelegramBot, "_cmd_finance", lambda self, chat_id: calls.append(chat_id))
+
+    bot.handle_text(OWNER, OWNER, "owner", "/finance")
+
+    assert calls == []
+    assert "ACCOUNT_LOCK_BLOCKED" in _audit_events(auth)
+    assert any("unavailable" in c.args[1] for c in api.send_message.call_args_list)
 
 
 def test_execute_and_close_callbacks_gated(tmp_path, monkeypatch):

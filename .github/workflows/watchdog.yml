@@ -36,5 +36,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE || 'false' }}
+          ENTRY_PAUSED: ${{ vars.ENTRY_PAUSED }}
           WALT_WATCHDOG_DISPATCH_ENTRY: ${{ vars.WALT_WATCHDOG_DISPATCH_ENTRY || 'false' }}
         run: python3 tools/watchdog_check.py

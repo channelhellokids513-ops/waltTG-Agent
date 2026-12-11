@@ -55,6 +55,7 @@ jobs:
 
       - name: Run daily scan and auto-execute
         env:
+          ENTRY_PAUSED: ${{ vars.ENTRY_PAUSED }}
           WALT_CLIENT_ID: ${{ secrets.WALT_CLIENT_ID }}
           WALT_REFRESH_TOKEN: ${{ secrets.WALT_REFRESH_TOKEN }}
           WALT_TOKEN_SYNC: "on"  # eksplisit: default on pernah hampir membakar token tanpa jalur tulis-balik (invarian R8)

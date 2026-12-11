@@ -20,7 +20,10 @@ from walt_bot import (
 
 def _make_mock_client() -> MagicMock:
     client = MagicMock()
-    client.preview_order.return_value = {"ok": True, "confirmationToken": "tok_open"}
+    client.preview_order.side_effect = lambda *a, **kw: {
+        "ok": True, "confirmationToken": "tok_open",
+        "action": {"request": {"autoClose": {"stopLoss": {"priceQuote": str(kw["sl"])}}}},
+    }
     client.preview_auto_close.return_value = {"ok": True, "confirmationToken": "tok_ac"}
     client.preview_close.return_value = {"ok": True, "confirmationToken": "tok_close"}
     client.execute.return_value = {"ok": True, "order": {"order_id": "ord_dyn_1"}}

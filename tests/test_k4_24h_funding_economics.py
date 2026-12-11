@@ -111,14 +111,18 @@ def test_short_engine1_diskip_saat_nonaktif(monkeypatch):
 
 def test_long_engine1_tetap_berjalan(monkeypatch):
     monkeypatch.delenv("ALLOW_ENGINE1_SHORT", raising=False)
-    verdict, _reason, mult = walt_bot.decide_go_nogo(_opp(), None)
+    from llm_research import Research
+    research = Research("BTC", None, "neutral", "", 0.5, "", consensus="STRONG", vendor_alignment="both_agree")
+    verdict, _reason, mult = walt_bot.decide_go_nogo(_opp(), research)
     assert (verdict, mult) == ("GO", 1.0)
 
 
 def test_short_engine1_bisa_dihidupkan_lewat_env(monkeypatch):
     monkeypatch.setenv("ALLOW_ENGINE1_SHORT", "true")
     opp = _opp(base_asset="AAVE", side="short", funding_daily=0.006)
-    verdict, _reason, mult = walt_bot.decide_go_nogo(opp, None)
+    from llm_research import Research
+    research = Research("AAVE", None, "neutral", "", 0.5, "", consensus="STRONG", vendor_alignment="both_agree")
+    verdict, _reason, mult = walt_bot.decide_go_nogo(opp, research)
     assert (verdict, mult) == ("GO", 1.0)
 def test_workflow_entry_meneruskan_knob_allow_engine1_short():
     """Knob yang tidak diteruskan workflow = knob yang tidak pernah aktif di produksi."""

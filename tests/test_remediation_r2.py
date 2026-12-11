@@ -7,6 +7,11 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import walt_bot
+from llm_research import Research
+
+
+def _healthy_research(asset):
+    return Research(asset, None, "neutral", "", 0.5, "", consensus="STRONG", vendor_alignment="both_agree")
 
 
 def _pos(side="long", entry=100.0, current=100.0, tp=None, sl=None, asset="NVDA"):
@@ -95,7 +100,7 @@ def test_p0_1_time_guard_skips_candidates_with_partial_timeout(monkeypatch, tmp_
     monkeypatch.setattr(walt_bot, "resolve_order_margin", lambda *a, **kw: (2.5, 100.0))
 
     import sheet_logger
-    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {})
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"XAU": _healthy_research("XAU")})
     monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 0})
 
     client = MagicMock()
@@ -135,7 +140,7 @@ def test_p0_1_open_position_always_attempts_autoclose_after_order_filled(monkeyp
     client.preview_order.return_value = {
         "ok": True,
         "confirmationToken": "tok_open",
-        "action": {"request": {}},  # tanpa autoClose -> harus set terpisah
+        "action": {"request": {"autoClose": {"stopLoss": {"priceQuote": "102"}}}},
     }
 
     def fake_exec(tok):
@@ -145,6 +150,7 @@ def test_p0_1_open_position_always_attempts_autoclose_after_order_filled(monkeyp
         return {"ok": True}
 
     client.execute.side_effect = fake_exec
+    client.record_open_slippage.return_value = {"fill": 101.0}
     client.preview_auto_close.return_value = {"ok": True, "confirmationToken": "tok_ac"}
 
     opp = walt_bot.Opportunity(
@@ -159,7 +165,7 @@ def test_p0_1_open_position_always_attempts_autoclose_after_order_filled(monkeyp
 
     # Jika waktu habis SEBELUM execute order -> order tidak dikirim
     client_low = MagicMock()
-    client_low.preview_order.return_value = {"ok": True, "confirmationToken": "tok_low", "action": {"request": {}}}
+    client_low.preview_order.return_value = {"ok": True, "confirmationToken": "tok_low", "action": {"request": {"autoClose": {"stopLoss": {"priceQuote": "102"}}}}}
     monkeypatch.setattr(walt_bot, "has_enough_job_time", lambda *a, **kw: False)
     monkeypatch.setattr(walt_bot, "get_job_remaining_minutes", lambda *a, **kw: 0.5)
     assert walt_bot.open_position(client_low, opp, margin=2.5, leverage=2) is None
@@ -181,7 +187,7 @@ def test_p1_1_single_margin_resolution_per_order_and_over_buffer_flag(monkeypatc
     monkeypatch.setattr(walt_bot, "send_telegram", lambda msg, **kw: tg_calls.append(msg))
 
     import sheet_logger
-    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {})
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"XAU": _healthy_research("XAU")})
     monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 1})
 
     prices = iter([100.0, 200.0, 300.0])
@@ -211,7 +217,7 @@ def test_p1_1_single_margin_resolution_per_order_and_over_buffer_flag(monkeypatc
     client.preview_order.return_value = {
         "ok": True,
         "confirmationToken": "tok_open",
-        "action": {"request": {"autoClose": {"tp": 97.5, "sl": 101.5}}},
+        "action": {"request": {"autoClose": {"takeProfit": {"priceQuote": "97.5"}, "stopLoss": {"priceQuote": "101.5"}}}},
     }
     client.execute.return_value = {"ok": True, "order": {"order_id": "ord_single"}}
 

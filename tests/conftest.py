@@ -2,6 +2,8 @@ import functools
 import hashlib
 import inspect
 import os
+import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,27 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+# Install before importing application modules or collecting tests. This is a Python-level
+# guard, not an OS sandbox: child processes must not be launched without separate isolation.
+def _network_blocked(*args, **kwargs):
+    raise RuntimeError("Real network access is disabled during tests; mock the transport explicitly")
+
+
+socket.socket.connect = _network_blocked
+socket.socket.connect_ex = _network_blocked
+socket.socket.sendto = _network_blocked
+if hasattr(socket.socket, "sendmsg"):
+    socket.socket.sendmsg = _network_blocked
+socket.getaddrinfo = _network_blocked
+socket.gethostbyname = _network_blocked
+socket.gethostbyname_ex = _network_blocked
+socket.gethostbyaddr = _network_blocked
+subprocess.Popen = _network_blocked
+os.system = _network_blocked
+for _name in ("popen", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe"):
+    if hasattr(os, _name):
+        setattr(os, _name, _network_blocked)
 
 import sheet_logger
 import training_data

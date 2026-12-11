@@ -214,6 +214,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
+          ENTRY_PAUSED: ${{ vars.ENTRY_PAUSED }}
           LOG_REDACT: "true"
           WALT_TOKEN_SYNC: "on"
           SLIPPAGE_PROBE_CONFIRM: "saya-ersetuju-order-nyata"

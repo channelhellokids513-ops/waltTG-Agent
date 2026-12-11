@@ -7,19 +7,19 @@ arah sebaliknya: CI & CLI memeriksa lock bersama sebelum menyentuh Walt.
 
 Mekanisme: GitHub repository variable `ACCOUNT_LOCK_STATE` berisi JSON
     {"holder": "ci:monitor", "token": "<uuid>", "acquired_at": <epoch>, "ttl_sec": <int>}
-Akuisisi = baca -> bebas/kedaluwarsa/milik-sendiri? -> tulis token kita -> tunggu settle ->
+Akuisisi = baca -> bebas/kedaluwarsa/token-sendiri? -> tulis token kita -> tunggu settle ->
 baca-balik; pegang hanya jika token yang terbaca == token kita. Bukan CAS atomik (API variable
 GitHub tidak mendukung If-Match), tapi jendela tabrakan menyempit ke ±2 detik dan TTL
 membersihkan lock basi bila proses mati — jauh lebih ketat daripada tanpa lock sama sekali.
 
-Kebijakan kegagalan: SEMUA error backend (401/404/tanpa kredensial/jaringan) = fail-open
-(True, "...") — menghentikan eksekusi trading karena lock tak terbaca lebih berbahaya
-daripada risiko tabrakan kecil yang sudah dimitigasi auto-resync TokenManager.
+Kebijakan kegagalan: backend tak tersedia atau verifikasi gagal menghentikan akuisisi.
+ACCOUNT_LOCK=off adalah bypass eksplisit yang berisiko dan dicatat oleh pemanggil.
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -66,7 +66,7 @@ def _log_backend_diag(op: str, code: int) -> None:
         return
     _DIAG_LOGGED = True
     log.warning(
-        f"account_lock: GitHub API {op} HTTP {code} — lock tidak terbaca, berjalan fail-open. "
+        f"account_lock: GitHub API {op} HTTP {code} — lock tidak terbaca, akses akun diblokir. "
         f"Berikan izin 'Variables: Read and write' pada GH_PAT untuk mengaktifkan proteksi dua-arah."
     )
 
@@ -87,9 +87,11 @@ def _read_state() -> tuple[Optional[dict[str, Any]], str]:
         value = (r.json() or {}).get("value") or ""
         try:
             state = json.loads(value) if value else {}
-        except Exception:
-            state = {}
-        return (state if isinstance(state, dict) else {}), ""
+        except (ValueError, TypeError):
+            return None, "backend_error"
+        if not isinstance(state, dict):
+            return None, "backend_error"
+        return state, ""
     except Exception:
         return None, "backend_error"
 
@@ -124,10 +126,12 @@ def _is_free_or_expired(state: dict[str, Any]) -> bool:
     if not holder:
         return True
     try:
-        acquired = float(state.get("acquired_at") or 0.0)
-        ttl = float(state.get("ttl_sec") or 0.0)
-    except (TypeError, ValueError):
-        return True
+        acquired = float(state["acquired_at"])
+        ttl = float(state["ttl_sec"])
+        if not math.isfinite(acquired) or not math.isfinite(ttl) or acquired <= 0 or ttl <= 0:
+            return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
     return time.time() - acquired > ttl
 
 
@@ -142,10 +146,14 @@ def peek() -> Optional[dict[str, Any]]:
     if not holder:
         return {"holder": "", "remaining_sec": 0.0, "free": True}
     try:
-        remaining = float(state.get("ttl_sec") or 0) - (time.time() - float(state.get("acquired_at") or 0))
-    except (TypeError, ValueError):
-        remaining = 0.0
-    return {"holder": holder, "remaining_sec": max(0.0, remaining), "free": remaining <= 0.0}
+        acquired = float(state["acquired_at"])
+        ttl = float(state["ttl_sec"])
+        if not math.isfinite(acquired) or not math.isfinite(ttl) or acquired <= 0 or ttl <= 0:
+            raise ValueError("invalid lease timing")
+        remaining = ttl - (time.time() - acquired)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {"holder": holder, "remaining_sec": 0.0, "free": False}
+    return {"holder": holder, "remaining_sec": max(0.0, remaining), "free": _is_free_or_expired(state)}
 
 
 def _encode(holder: str, token: str, ttl_sec: float) -> str:
@@ -155,21 +163,23 @@ def _encode(holder: str, token: str, ttl_sec: float) -> str:
 
 
 def acquire(holder: str, ttl_sec: float, wait_sec: float = 0.0, settle_sec: float = 1.2) -> tuple[bool, str]:
-    """Coba pegang lock atas nama `holder`. Selalu fail-open (True) saat backend tak terbaca."""
+    """Coba pegang lock; error backend dan verifikasi gagal menolak akses."""
     if not enabled():
         return True, "disabled"
     state0, reason0 = _read_state()
     if state0 is None:
-        return True, reason0  # backend_unavailable / backend_error -> jangan blokir
+        return False, reason0
     deadline = time.time() + max(0.0, wait_sec)
     first = True
     while True:
         state, reason = (state0, reason0) if first else _read_state()
         first = False
         if state is None:
-            return True, reason  # fail-open
+            return False, reason
         theirs = str(state.get("holder") or "")
-        if theirs and theirs != holder and not _is_free_or_expired(state):
+        own_token = _LEASES.get(holder)
+        owns_lease = bool(own_token and theirs == holder and state.get("token") == own_token)
+        if theirs and not _is_free_or_expired(state) and not owns_lease:
             if time.time() >= deadline:
                 return False, f"held:{theirs}"
             time.sleep(min(1.5, max(0.1, deadline - time.time())))
@@ -177,13 +187,13 @@ def acquire(holder: str, ttl_sec: float, wait_sec: float = 0.0, settle_sec: floa
         my_token = _LEASES.get(holder) or uuid.uuid4().hex
         ok, reason = _write_state(_encode(holder, my_token, ttl_sec))
         if not ok:
-            return True, reason  # gagal menulis = backend error -> fail-open, jangan macet
+            return False, reason
         time.sleep(settle_sec)
-        check, _cr = _read_state()
-        if check is None or str(check.get("token") or "") == my_token:
+        check, reason = _read_state()
+        if check is None:
+            return False, reason
+        if str(check.get("token") or "") == my_token:
             _LEASES[holder] = my_token
-            if check is None:
-                log.warning("account_lock: verifikasi read-back gagal; lanjut dengan lease lokal")
             return True, "acquired"
         if time.time() >= deadline:
             return False, f"contested:{str(check.get('holder') or '?')}"

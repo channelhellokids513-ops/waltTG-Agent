@@ -156,6 +156,22 @@ def test_meta_aggregator_rule_based_aligns_qwen_and_glm():
     assert agg["vendor_alignment"] == "both_agree"
 
 
+def test_gear_bootstrap_counts_missing_research_but_not_failed_research(monkeypatch):
+    monkeypatch.setenv("ALLOW_ENGINE1_SHORT", "true")
+    assets = sorted(walt_bot.ALLOWED_CRYPTO)[:2]
+    opps = [walt_bot.Opportunity(contract_id=i, base_asset=asset, funding_daily=0.006,
+                                 volume_24h=5_000_000.0, max_leverage=2, side="short")
+            for i, asset in enumerate(assets)]
+    failed = llm_research.Research(
+        ticker=assets[1], days_to_earnings=None, news_sentiment="unknown",
+        narrative="failed", confidence=0.0, fetched_at="2026-11-23T15:00:00+00:00",
+        consensus="NO_DATA",
+    )
+    assert walt_bot.count_go_opportunities(opps, researches={assets[1]: failed}) == 1
+    assert walt_bot.decide_go_nogo(opps[0], None)[0] == "SKIP"
+    assert walt_bot.decide_go_nogo(opps[1], failed)[0] == "SKIP"
+
+
 def test_gear_four_tiers_and_gear3_lifts_research_caps(monkeypatch, tmp_path):
     # K4: fixture peluang di sini SHORT (funding positif); yang diuji adalah gear, bukan leg SHORT.
     monkeypatch.setenv("ALLOW_ENGINE1_SHORT", "true")
