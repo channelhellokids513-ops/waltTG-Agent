@@ -67,7 +67,7 @@ def test_invalid_grant_recovers_once_from_mirror(monkeypatch, no_side_effects):
 
 
 def test_mirror_equal_to_env_is_not_retried(monkeypatch, no_side_effects):
-    """Mirror identik dengan token kita = bukan race; jangan kirim OAuth kedua (tidak ada guna)."""
+    """Mirror identik dengan token kita = bukan race; tidak ada gunanya kirim OAuth tambahan."""
     calls = []
 
     def fake_post(_url, data=None, timeout=None):
@@ -75,11 +75,63 @@ def test_mirror_equal_to_env_is_not_retried(monkeypatch, no_side_effects):
         return _Resp(400, {"error": "invalid_grant"}, text='{"error":"invalid_grant"}')
 
     monkeypatch.setattr(tm.httpx, "post", fake_post)
+    monkeypatch.setattr(tm.time, "sleep", lambda *_a: None)
     monkeypatch.setattr(tm, "read_rotation_mirror", lambda: "RT_SAME")
     mgr = tm.TokenManager(client_id="cid", refresh_token="RT_SAME")
     with pytest.raises(httpx.HTTPStatusError):
         mgr.get_access_token()
     assert calls == ["RT_SAME"], "tidak boleh ada percobaan OAuth kedua"
+
+
+def test_mirror_written_just_after_first_read_is_picked_up(monkeypatch, no_side_effects):
+    """Jendela sempit: mirror belum tertulis saat baca pertama, sudah ada di percobaan berikutnya.
+
+    Mirror ditulis SETELAH Walt membalas, jadi pembaca bisa tiba lebih dulu. Sekali-baca akan
+    tetap gagal tepat di jendela itu; percobaan berjeda menutupnya.
+    """
+    reads = []
+    posts = []
+
+    def fake_post(_url, data=None, timeout=None):
+        posts.append(data["refresh_token"])
+        if len(posts) == 1:
+            return _Resp(400, {"error": "invalid_grant"}, text='{"error":"invalid_grant"}')
+        return _Resp(200, {"access_token": "AT", "expires_in": 3600, "refresh_token": "RT_NEW"})
+
+    def fake_read():
+        reads.append(1)
+        # Baca ke-1 (di dalam handler) belum ada; baca ke-2 baru berisi token segar.
+        return None if len(reads) == 1 else "RT_FRESH"
+
+    monkeypatch.setattr(tm.httpx, "post", fake_post)
+    monkeypatch.setattr(tm.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(tm, "read_rotation_mirror", fake_read)
+    monkeypatch.setattr(tm, "publish_rotation_mirror", lambda *a: True)
+
+    mgr = tm.TokenManager(client_id="cid", refresh_token="RT_STALE")
+    assert mgr.get_access_token() == "AT"
+    assert posts == ["RT_STALE", "RT_FRESH"]
+
+
+def test_mirror_is_persisted_before_secret(monkeypatch, no_side_effects):
+    """Mirror WAJIB ditulis sebelum secret: bila proses mati sesudahnya, job berikutnya
+    masih bisa pulih dari Variable (secret tidak bisa dibaca ulang)."""
+    order = []
+
+    def fake_post(_url, data=None, timeout=None):
+        return _Resp(200, {"access_token": "AT", "expires_in": 3600, "refresh_token": "RT_NEW"})
+
+    monkeypatch.setattr(tm.httpx, "post", fake_post)
+    monkeypatch.setattr(tm, "publish_rotation_mirror",
+                        lambda *a: order.append("mirror") or True)
+    monkeypatch.setattr(tm, "update_github_secret",
+                        lambda *a, **k: order.append("secret") or True)
+    monkeypatch.setenv("GH_PAT", "pat")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+
+    mgr = tm.TokenManager(client_id="cid", refresh_token="RT_OLD")
+    mgr.get_access_token()
+    assert order == ["mirror", "secret"]
 
 
 def test_mirror_failure_still_raises(monkeypatch, no_side_effects):
