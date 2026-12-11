@@ -23,7 +23,7 @@ def _isolasi():
     sheet_logger.reset_ledger_warning_state()
 
 
-def _research(ticker="NVDA", failures=(), earnings_status="ok", voters=3):
+def _research(ticker="NVDA", failures=(), earnings_status="ok", voters=3, voters_attempted=0):
     return llm_research.Research(
         ticker=ticker,
         days_to_earnings=None,
@@ -33,6 +33,7 @@ def _research(ticker="NVDA", failures=(), earnings_status="ok", voters=3):
         fetched_at="2026-11-20T00:00:00+00:00",
         voters_count=voters,
         voter_failures=list(failures),
+        voters_attempted=voters_attempted,
         earnings_status=earnings_status,
     )
 
@@ -124,15 +125,34 @@ def test_register_mengagregasi_empat_aset_menjadi_satu_peringatan_per_sumber(mon
     assert walt_bot.input_meta_snapshot() == {}
 
 
-def test_voter_summary_menghitung_aset_bukan_jumlah_voter(monkeypatch, caplog):
+def test_voter_summary_memakai_slot_voter_sebagai_denominator(monkeypatch, caplog):
+    """Denominator = aset x voter, BUKAN aset saja.
+
+    Bug produksi 2026-12-11: 12 kegagalan voter pada 3 aset dilaporkan "12/3 (400%)".
+    Perbaikan lama hanya menyamarkan angka menjadi "3/3 (100%)" — 12 kegagalan tampak
+    seperti 3. Yang benar: 12/12 (100%). Rasio harus jujur pada kedua arah.
+    """
+    monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **k: None)
+    for asset in ("BTC", "ETH", "XRP"):
+        walt_bot.record_research_health(
+            asset, _research(asset, failures=["V1", "V2", "V3", "V4"], voters_attempted=4)
+        )
+    with caplog.at_level(logging.WARNING, logger="walt_bot"):
+        snap = walt_bot.flush_input_health()
+    assert snap["input.voter_swarm"]["failed"] == 12
+    assert "[input.voter_swarm] 12/12 item gagal (100%)" in caplog.text
+    assert "400%" not in caplog.text
+
+
+def test_voter_ratio_tidak_melebihi_seratus_persen_tanpa_voters_attempted(monkeypatch, caplog):
+    """Tanpa info voter yang dijalankan, rasio tetap tidak boleh > 100%."""
     monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **k: None)
     for asset in ("BTC", "ETH", "XRP"):
         walt_bot.record_research_health(asset, _research(asset, failures=["V1", "V2", "V3", "V4"]))
     with caplog.at_level(logging.WARNING, logger="walt_bot"):
-        snap = walt_bot.flush_input_health()
-    assert snap["input.voter_swarm"]["failed"] == 12
-    assert "[input.voter_swarm] 3/3 item gagal (100%)" in caplog.text
+        walt_bot.flush_input_health()
     assert "400%" not in caplog.text
+    assert "item gagal (100%)" in caplog.text
 
 
 def test_kegagalan_tunggal_dilaporkan_tanpa_alert(monkeypatch, caplog):

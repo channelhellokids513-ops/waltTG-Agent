@@ -255,6 +255,7 @@ class Research:
     # status sumber kalender earnings dipakai pemanggil untuk agregasi + Step Summary, sehingga
     # siklus 3/4 voter tidak lagi dilaporkan sebagai siklus sehat.
     voter_failures: list[str] = field(default_factory=list)
+    voters_attempted: int = 0  # jumlah voter yang dijalankan untuk aset ini (denominator rasio)
     earnings_status: str = "unknown"  # unknown | ok | no_data | past_only | http_error:<kode> | exception:<tipe> | no_crumb
     secondary_provider: str = "gemini"  # "oak_single" | "gemini" (Idle) | "glm" (multi-opportunity > 1)
     headlines: list[str] = field(default_factory=list)
@@ -1768,6 +1769,7 @@ def research_stock(
             overall_consensus_level="NONE",
             earnings_status=earnings_status,
             voter_failures=voter_failures,
+            voters_attempted=len(tasks),
         )
 
     # 2. Pre-processing Varians & Konsensus P1-P7
@@ -1854,6 +1856,7 @@ def research_stock(
         aggregator_details=agg_result,
         earnings_status=earnings_status,
         voter_failures=voter_failures,
+        voters_attempted=len(tasks),
         secondary_provider=active_secondary,
         headlines=list(headlines),
         oak_context_block=oak_block,

@@ -678,10 +678,20 @@ def _log_failure_summary(
     total: int,
     warn_ratio: float = 0.3,
     warn_min: int = 3,
+    affected: Optional[int] = None,
+    affected_total: Optional[int] = None,
 ) -> None:
     """
     Agregasi kegagalan per-item menjadi tepat satu baris log.warning (maks 5 contoh + '...'),
-    dan kirim maksimal satu alert Telegram bila jumlah >= warn_min dan rasio >= warn_ratio.
+    dan kirim maksimal satu alert Telegram bila lewat ambang.
+
+    Dua ukuran dipisahkan dengan sengaja:
+      - `affected`/`affected_total` (opsional) = entitas yang TERDAMPAK (mis. aset) dan totalnya;
+        inilah dasar AMBANG alert, karena "4 aset kehilangan sumber" itu penting walau rasionya
+        kecil terhadap total slot voter.
+      - `failures`/`total` = slot yang gagal; dipakai untuk RASIO yang DITAMPILKAN.
+    Bug 2026-12-11: satu denominator dipakai untuk keduanya, sehingga 12 kegagalan voter pada
+    3 aset tampil "400%".
     """
     if not failures:
         return
@@ -689,11 +699,21 @@ def _log_failure_summary(
     sample = ", ".join(failures[:5])
     if count > 5:
         sample = f"{sample}, ..."
-    denom = max(1, int(total))
+    # Rasio hanya bermakna bila denominator menyatakan SATUAN YANG SAMA dengan `failures`.
+    denom = max(1, int(total), count)
     ratio = count / denom
     msg = f"[{context}] {count}/{denom} item gagal ({ratio*100:.0f}%): {sample}"
+    if affected is not None and affected_total:
+        # Tampilkan konteks yang benar-benar dipakai untuk ambang, agar tidak menyesatkan.
+        msg = (
+            f"[{context}] {count}/{denom} item gagal ({ratio*100:.0f}%); "
+            f"{affected}/{max(1, int(affected_total))} sumber terdampak: {sample}"
+        )
     log.warning(msg)
-    if count >= warn_min and ratio >= warn_ratio:
+    # Ambang memakai entitas terdampak bila tersedia, selain itu jumlah item gagal.
+    hit_count = int(affected) if affected is not None else count
+    hit_ratio = (hit_count / max(1, int(affected_total))) if affected_total else ratio
+    if hit_count >= warn_min and hit_ratio >= warn_ratio:
         try:
             send_telegram(f"⚠️ {msg}")
         except Exception as exc:
@@ -734,6 +754,13 @@ def record_research_health(asset: str, research: Optional[Research]) -> None:
         return
     for voter in getattr(research, "voter_failures", None) or []:
         record_input_failure("input.voter_swarm", f"{asset}:{voter}")
+    # Denominator voter harus "aset x voter yang benar-benar dijalankan", bukan jumlah aset.
+    # Tanpa ini, 12 kegagalan voter pada 3 aset tampil sebagai "400%" (bug 2026-12-11).
+    slots = int(getattr(research, "voters_attempted", 0) or 0)
+    if slots > 0:
+        _INPUT_PROBED["voter_slots_per_asset"] = max(
+            _INPUT_PROBED.get("voter_slots_per_asset", 0), slots
+        )
     status = str(getattr(research, "earnings_status", "ok") or "ok")
     if status.startswith(EARNINGS_OUTAGE_PREFIXES):
         record_input_failure("input.earnings_source", f"{asset}:{status}")
@@ -777,8 +804,17 @@ def flush_input_health() -> dict[str, Any]:
     for context in sorted(_INPUT_FAILURES):
         failures = _INPUT_FAILURES[context]
         if context == "input.voter_swarm":
-            affected_assets = list(dict.fromkeys(item.split(":", 1)[0] for item in failures))
-            _log_failure_summary(context, affected_assets, total=max(total, len(affected_assets)))
+            # Satu kegagalan = satu (aset, voter). Denominator yang benar adalah jumlah
+            # aset yang diperiksa x jumlah voter per aset, bukan jumlah aset saja.
+            # Dengan denominator aset, 12 kegagalan voter pada 3 aset tampil "400%".
+            num_voters = max(1, _INPUT_PROBED.get("voter_slots_per_asset", 4))
+            affected_assets = len(dict.fromkeys(i.split(":", 1)[0] for i in failures))
+            _log_failure_summary(
+                context, failures, total=max(total * num_voters, len(failures)),
+                # Ambang tetap berbasis ASET terdampak: "4 aset kehilangan voter" harus
+                # berbunyi walau 4/32 slot terlihat kecil (12%).
+                affected=affected_assets, affected_total=total,
+            )
         else:
             _log_failure_summary(context, failures, total=total)
     return input_health_snapshot()
