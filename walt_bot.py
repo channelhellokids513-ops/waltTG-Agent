@@ -2487,11 +2487,15 @@ def _flag_unprotected_position(opp: "Opportunity", order_id: Optional[str], marg
 
 def unprotected_positions_block_entry(regime_path: str = "logs/market_regime.json") -> Optional[str]:
     """Alasan string bila entry harus diblokir karena ada posisi tanpa proteksi terbukti."""
-    try:
-        state = _load_execution_regime(regime_path)
-    except Exception as exc:
-        log.warning(f"unprotected_positions_block_entry: state tak terbaca ({type(exc).__name__})")
-        return None
+    state, err = _load_execution_regime_strict(regime_path)
+    if err:
+        # G8 (fail-closed): state yang TIDAK TERBACA bukan bukti "tidak ada posisi tanpa proteksi".
+        # Mengembalikan None di sini membuat gerbang hilang persis ketika file rusak.
+        log.error(
+            f"unprotected_positions_block_entry: {err} — entry diblokir sampai status proteksi "
+            "bisa diverifikasi"
+        )
+        return f"status proteksi posisi tidak dapat diperiksa ({err}) — entry ditahan (fail-closed)"
     flags = state.get("unprotected_positions")
     if not isinstance(flags, dict) or not flags:
         return None
@@ -4178,6 +4182,30 @@ def _load_execution_regime(regime_path: str = "logs/market_regime.json") -> dict
     return {}
 
 
+def _load_execution_regime_strict(regime_path: str = "logs/market_regime.json") -> tuple[dict, Optional[str]]:
+    """Baca state DAN laporkan bila file ada tetapi tidak terbaca.
+
+    `_load_execution_regime` mengembalikan `{}` untuk dua keadaan yang sangat berbeda:
+    (a) file memang belum ada, dan (b) file ADA tetapi rusak/tidak bisa diparse.
+    Pengaman fail-closed wajib membedakannya — kalau tidak, kerusakan state tampak
+    seperti "state kosong yang aman".
+    Return (state, error_keterangan).
+
+    Sengaja memakai `_load_execution_regime` untuk isi state (bukan membaca ulang sendiri),
+    supaya patch/override pada loader utama tetap berlaku untuk semua pemanggil.
+    """
+    if not os.path.exists(regime_path):
+        return _load_execution_regime(regime_path), None
+    try:
+        with open(regime_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        return {}, f"{type(exc).__name__}: state ada tetapi tidak terbaca"
+    if not isinstance(data, dict):
+        return {}, f"state berisi {type(data).__name__}, bukan object"
+    return _load_execution_regime(regime_path), None
+
+
 def _save_execution_regime(data: dict, regime_path: str = "logs/market_regime.json"):
     """Simpan state rezim eksekusi ke disk."""
     try:
@@ -4295,9 +4323,38 @@ def check_daily_circuit_breaker(
         _save_execution_regime(state, regime_path=regime_path)
         return False, "OK"
 
-    start_eq = float(cb.get("start_equity") or total_equity)
-    if start_eq <= 0:
-        return False, "OK"
+    # JANGAN pakai `or total_equity`: nilai 0/"rusak" adalah falsy, sehingga justru diganti
+    # nilai sehat dan kerusakannya tersembunyi. Baca apa adanya, lalu validasi.
+    raw_start = cb.get("start_equity")
+    try:
+        start_eq = float(raw_start)
+    except (TypeError, ValueError):
+        start_eq = float("nan")
+    if not math.isfinite(start_eq) or start_eq <= 0:
+        # G2 (fail-closed): `start_equity` tersimpan bisa 0/NaN bila pembacaan saldo gagal saat
+        # siklus pertama hari itu. Membiarkannya lolos ("OK") berarti pembatas rugi harian tidak
+        # pernah aktif justru pada hari yang datanya rusak. Perlakukan sebagai tripped.
+        log.warning(
+            f"Circuit breaker harian: start_equity tidak valid ({cb.get('start_equity')!r}) "
+            f"— entry dihentikan sampai saldo awal hari terbaca."
+        )
+        if send_alert and not cb.get("alert_sent"):
+            cb["alert_sent"] = True
+            try:
+                send_telegram(
+                    "🚨 *CIRCUIT BREAKER HARIAN — DATA TIDAK VALID*\n"
+                    f"Ekuitas awal hari terbaca `{cb.get('start_equity')!r}` (tidak valid).\n"
+                    "Entry baru dihentikan sampai `00:00 UTC` berikutnya agar rugi tidak berlindung "
+                    "di balik data rusak. Risk monitor tetap aktif."
+                )
+            except Exception as exc:
+                log.warning(f"Gagal kirim alert circuit breaker: {exc}")
+        state["daily_circuit_breaker"] = cb
+        _save_execution_regime(state, regime_path=regime_path)
+        return True, (
+            f"circuit breaker harian: ekuitas awal hari tidak valid "
+            f"({cb.get('start_equity')!r}) — entry dihentikan (fail-closed)"
+        )
 
     drop_pct = (start_eq - total_equity) / start_eq
     if cb.get("tripped") or drop_pct >= lim:
@@ -4384,11 +4441,23 @@ def check_drawdown_guard(
     if trades is None:
         try:
             import sheet_logger as _sl
-            from tools.perf_metrics import parse_trades
+            from tools.perf_metrics import count_unparsed_pnl_rows, parse_trades
             rows, _status = _sl.fetch_sheet_csv_rows_ex(
                 "Closed_Positions", expected_col_name="Exit Price ($)"
             )
             trades = parse_trades(rows)[0] if rows else None
+            # G10 (fail-closed): baris ber-PnL tak terbaca berarti ledger TIDAK membuktikan
+            # drawdown masih di bawah batas. Baris itu bisa menyembunyikan kerugian nyata.
+            unparsed = count_unparsed_pnl_rows(rows) if rows else 0
+            if unparsed > 0:
+                log.error(
+                    f"Drawdown guard: {unparsed} baris Closed_Positions tidak punya PnL terbaca — "
+                    "entry dijeda sampai ledger lengkap (fail-closed)"
+                )
+                return True, (
+                    f"pengaman drawdown: {unparsed} baris ledger tanpa PnL terbaca -> "
+                    "entry dijeda siklus ini (fail-closed)"
+                )
         except Exception as exc:
             log.warning(f"Drawdown guard: ledger tidak terbaca ({type(exc).__name__}): {exc}")
             trades = None

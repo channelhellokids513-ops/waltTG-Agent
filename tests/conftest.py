@@ -263,4 +263,7 @@ def drawdown_guard_clear(request, monkeypatch: pytest.MonkeyPatch):
     """
     if request.module.__name__.endswith("test_drawdown_guard"):
         return
+    # Modul khusus pengaman fail-closed wajib menguji fungsi ASLI (G2/G8/G10).
+    if request.module.__name__.endswith("test_fail_closed_guards"):
+        return
     monkeypatch.setattr(walt_bot, "check_drawdown_guard", lambda *a, **kw: (False, "OK"))
