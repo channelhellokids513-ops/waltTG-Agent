@@ -162,6 +162,22 @@ Set repository variable `ENTRY_PAUSED=true` untuk menghentikan order baru, terma
 
 Variabel workflow dibaca saat job dimulai: mengubahnya tidak menghentikan job/proses yang sudah berjalan atau order yang sudah terkirim. Tunggu run aktif selesai dan verifikasi posisi. Proses lokal harus menerima environment yang sama secara eksplisit.
 
+### Token GitHub: `GH_PAT` vs `GH_PATH` (keduanya nama alternatif)
+
+`GH_PAT` dan `GH_PATH` adalah **token GitHub yang sama-sama berfungsi sebagai PAT** — bukan dua fungsi berbeda. Semua kode memakai urutan fallback yang identik:
+
+```
+GH_PAT → GH_PATH → GITHUB_PAT → PAT
+```
+
+Nilai pertama yang ada yang dipakai. `GH_PAT` adalah nama utama (dan yang aktif saat ini — run produksi menunjukkan `GH_PAT: ***` ter-inject); `GH_PATH` adalah nama cadangan warisan yang dipertahankan demi kompatibilitas. Token ini dipakai untuk:
+
+- menulis ulang GitHub Secret `WALT_REFRESH_TOKEN` setelah rotasi OAuth;
+- memegang `ACCOUNT_LOCK_STATE` dan mencerminkan `WALT_REFRESH_TOKEN_LATEST` (Variables);
+- menyinkronkan `STRATEGY_CONFIG_JSON` dan memeriksa antrean run dari bot Telegram.
+
+Izin yang dibutuhkan: **Secrets: Read and write** + **Variables: Read and write** pada repo.
+
 ### Jendela Pemeliharaan & Pemulihan Kredensial (`MAINTENANCE_MODE`)
 
 GitHub Actions me-rotate `WALT_REFRESH_TOKEN` secara otomatis (± setiap jam) dan menulis ulang GitHub Secret. Karena secret tidak bisa dibaca kembali ke mesin lokal, menjalankan bot secara lokal berbarengan dengan CI dapat memicu tabrakan rotasi (`invalid_grant`).
@@ -219,7 +235,12 @@ Langkah pemeliharaan aman:
    **Prasyarat baru sebelum `MAINTENANCE_MODE=false` (2026-12-11):**
    - `GH_PAT` harus punya izin **Variables: Read and write** (dipakai `ACCOUNT_LOCK_STATE` **dan**
      `WALT_REFRESH_TOKEN_LATEST`). Tanpa izin ini, mirror rotasi gagal dan race `invalid_grant`
-     akan berulang.
+     akan berulang. Verifikasi dulu:
+     `$env:GH_PAT = (gh auth token); $env:GITHUB_REPOSITORY = "owner/repo"; python tools/verify_github_token.py`
+     → harus keluar `HASIL: SIAP`. Tool ini membuat lalu menghapus variabel probe `TOKEN_PERMISSION_PROBE`.
+   - `WALT_REFRESH_TOKEN_LATEST` **tidak perlu dibuat manual** — `publish_rotation_mirror` membuatnya
+     saat rotasi pertama. GitHub menolak variabel bernilai kosong (HTTP 422), jadi pembuatan manual
+     dengan nilai kosong akan gagal dan itu normal.
    - Pastikan `unprotected_positions` di `logs/market_regime.json` **kosong**. Bila berisi, entry
      diblokir sampai posisi yang bersangkutan diberi SL atau ditutup.
    - Setelah `DRY_RUN=true` dan `MAINTENANCE_MODE=false`, amati minimal **3 siklus `risk-monitor`**.

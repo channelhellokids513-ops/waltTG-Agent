@@ -187,7 +187,21 @@ def publish_rotation_mirror(repo: str, refresh_token: str, pat: str) -> bool:
         if r.status_code == 404:
             r = httpx.post(f"https://api.github.com/repos/{repo}/actions/variables",
                            headers=_var_headers(pat), json=payload, timeout=15.0)
-            return r.status_code in (200, 201)
+            if r.status_code in (200, 201):
+                return True
+            # 422/409 dari POST = nama sudah dipakai (balapan dua job). Teks pesannya tidak
+            # konsisten ("Variable already exists" / "already_exists"), jadi cukup status-nya.
+            if r.status_code in (422, 409):
+                r = httpx.patch(
+                    f"https://api.github.com/repos/{repo}/actions/variables/{ROTATION_MIRROR_VAR}",
+                    headers=_var_headers(pat), json=payload, timeout=15.0,
+                )
+                if r.status_code in (200, 204):
+                    return True
+                log.warning(f"publish_rotation_mirror: patch-after-409 HTTP {r.status_code}")
+                return False
+            log.warning(f"publish_rotation_mirror: create HTTP {r.status_code}")
+            return False
         log.warning(f"publish_rotation_mirror: HTTP {r.status_code}")
         return False
     except Exception as exc:
