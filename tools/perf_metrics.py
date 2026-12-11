@@ -33,6 +33,10 @@ STAGE_A_NET_WINDOW_DAYS = 28
 STAGE_B_MIN_DAYS = 21
 STAGE_B_MAX_DRAWDOWN_PCT = 0.10
 SAMPLING_BASELINE_DATE = "2026-12-03"
+# Batas ISO yang mencerminkan `drawdown_since_yyyymmdd` (20261203) pada default strategi.
+# Dipakai `count_unparsed_pnl_rows` agar baris warisan sebelum reset tidak dianggap
+# "menyembunyikan rugi" — baris itu lahir sebelum ledger mencatat PnL, jadi tidak relevan.
+_DRAWDOWN_SINCE_ISO = "2026-12-03"
 
 
 def _reconfigure_stdout() -> None:
@@ -82,6 +86,8 @@ def parse_trades(rows: list[list[str]]) -> tuple[list[dict], int]:
 
     trades: list[dict] = []
     legacy = 0
+    # Baris yang tidak bisa dihitung PnL-nya. Dihitung agar pengaman drawdown bisa memutuskan
+    # secara sadar: "tidak ada data" != "tidak ada rugi" (G10).
     for r in rows[1:]:
         pnl_raw = cell(r, i_pnl)
         if not pnl_raw:
@@ -110,6 +116,47 @@ def parse_trades(rows: list[list[str]]) -> tuple[list[dict], int]:
             }
         )
     return trades, legacy
+
+
+def count_unparsed_pnl_rows(rows: list[list[str]]) -> int:
+    """Jumlah baris ber-PnL KOSONG/tak terbaca yang MASIH RELEVAN untuk pengaman drawdown.
+
+    G10 (fail-closed) hanya boleh menahan entry bila baris tak terbaca itu bisa
+    MENYEMBUNYIKAN kerugian baru — yaitu baris sejak tanggal reset drawdown.
+
+    Baris warisan lama (mis. 2026-11-19, sebelum `drawdown_since_yyyymmdd`) memang tidak
+    punya PnL karena lahir sebelum ledger mencatatnya; ia tidak bisa menyembunyikan rugi
+    yang dihitung pengaman ini. Tanpa batas tanggal, 41 baris warisan akan menghentikan
+    SELURUH trading selamanya — pengaman yang membekukan sistem, bukan melindunginya.
+    """
+    if not rows:
+        return 0
+    header = [c.strip() for c in rows[0]]
+    i_pnl = header.index("PnL ($)") if "PnL ($)" in header else -1
+    i_asset = header.index("Asset") if "Asset" in header else -1
+    i_ts = header.index("Timestamp (UTC)") if "Timestamp (UTC)" in header else -1
+    count = 0
+    for r in rows[1:]:
+        def cell(i: int) -> str:
+            return r[i].strip() if 0 <= i < len(r) else ""
+        if not cell(i_asset):
+            continue  # baris kosong, bukan baris data
+        raw = cell(i_pnl)
+        bad = False
+        if not raw:
+            bad = True
+        else:
+            try:
+                float(raw.replace(",", ""))
+            except ValueError:
+                bad = True
+        if not bad:
+            continue
+        # Hanya baris dalam jendela drawdown yang dapat menyembunyikan rugi.
+        ts = cell(i_ts)[:10]
+        if ts and len(ts) == 10 and ts >= _DRAWDOWN_SINCE_ISO:
+            count += 1
+    return count
 
 
 def stats(items: Iterable[dict]) -> dict:
