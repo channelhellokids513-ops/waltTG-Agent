@@ -155,6 +155,62 @@ def edge_gate(trades: list[dict]) -> dict:
     return {"passed": not reasons, "reasons": reasons, "top_asset": top, "realized": s_all, "ex_top": s_ex}
 
 
+def sampling_progress(trades: list[dict], since: Optional[str] = SAMPLING_BASELINE_DATE,
+                      target: int = EDGE_MIN_TRADES) -> dict:
+    """Progres pengumpulan sampel sejak baseline — ukuran yang dipakai pemilik untuk
+    memutuskan kapan strategi boleh diubah.
+
+    Kenapa tidak cukup `len(trades)`: hitungan total mencampur rezim strategi yang berbeda.
+    Per 2026-12-11 tab berisi 60 trade ber-PnL, tetapi hanya 22 yang berada sesudah baseline;
+    38 sisanya dari strategi lama. Memakai angka 60 membuat progres tampak 6x lebih cepat
+    dari kenyataan.
+    """
+    since_dt = parse_since(since)
+    scoped = filter_trades_since(trades, since_dt) if since_dt is not None else list(trades)
+    return {
+        "since": since,
+        "collected": len(scoped),
+        "target": int(target),
+        "remaining": max(0, int(target) - len(scoped)),
+        "all_pnl_trades": len(trades),
+    }
+
+
+def format_sampling_progress_line(prog: dict) -> str:
+    """Satu baris jujur: berapa terkumpul / target, sisanya, dan konteks total mentah."""
+    label = f"sejak {prog['since']}" if prog.get("since") else "semua data"
+    pct = (prog["collected"] / prog["target"] * 100) if prog["target"] else 0.0
+    line = (
+        f"🎯 Sampel ({label}): {prog['collected']}/{prog['target']} ({pct:.0f}%)"
+        f" — sisa {prog['remaining']}"
+    )
+    if prog["all_pnl_trades"] > prog["collected"]:
+        line += f"\n   (total mentah {prog['all_pnl_trades']} termasuk rezim sebelum baseline — jangan dipakai)"
+    return line
+
+
+def concentration_check(trades: list[dict], top_n: int = 3) -> dict:
+    """Apakah laba bergantung pada segelintir trade?
+
+    PF/expectancy yang positif bisa menipu bila 3 trade menyumbang seluruh laba: tanpa
+    tiga itu hasilnya bisa negatif. Ini alat bantu KEPUTUSAN, bukan gerbang otomatis.
+    """
+    ordered = sorted(trades, key=lambda t: t["pnl"], reverse=True)
+    net = sum(t["pnl"] for t in ordered)
+    top = ordered[:top_n]
+    top_net = sum(t["pnl"] for t in top)
+    rest = stats(ordered[top_n:])
+    return {
+        "net": net,
+        "top_n": top_n,
+        "top_net": top_net,
+        "top_share": (top_net / net) if net else 0.0,
+        "rest_n": rest["n"],
+        "rest_net": rest["net"],
+        "fragile": bool(rest["net"] <= 0 < net and len(ordered) > top_n),
+    }
+
+
 def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
         return None
@@ -439,7 +495,16 @@ def report(
 
         out.append(f"\n-- Sejak baseline sampling ({since}) --")
         out.append(_line(f"SEJAK {since}", stats(since_trades)))
+        out.append(format_sampling_progress_line(sampling_progress(since_trades, since=since)))
         _append_group_breakdown(out, since_trades, ("engine", "sumber exit"))
+
+        conc = concentration_check(since_trades, top_n=1)
+        if conc["rest_n"] > 0:
+            out.append(
+                f"ketahanan: buang {conc['top_n']} trade terbaik -> sisa n={conc['rest_n']} "
+                f"net=${conc['rest_net']:+.4f}"
+                + ("  ⚠️ laba bergantung pada sedikit trade" if conc["fragile"] else "  (laba menyebar)")
+            )
 
         g = edge_gate(since_trades)
         out.append(
@@ -509,6 +574,19 @@ def telegram_summary(
         f"expectancy=${g['realized']['expectancy']:+.4f}, PF tanpa {g['top_asset'] or '-'}={pf_ex}",
         f"(baris warisan dikeluarkan: {legacy})",
     ])
+    # Progres sampel + ketahanan laba: dua hal yang paling sering disalahbaca dari angka total.
+    if since_dt is not None:
+        lines.append("")
+        lines.append(format_sampling_progress_line(sampling_progress(eval_trades, since=since)))
+    # top_n=1: dengan sampel kecil, membuang 3 trade terlalu agresif untuk menyimpulkan.
+    # Satu trade terbaik yang menyumbang hampir seluruh laba sudah cukup jadi tanda bahaya.
+    conc = concentration_check(eval_trades, top_n=1)
+    if conc["rest_n"] > 0:
+        lines.append(
+            f"🧪 Ketahanan: buang {conc['top_n']} trade terbaik -> sisa n={conc['rest_n']} "
+            f"net=${conc['rest_net']:+.2f}"
+            + ("  ⚠️ laba bergantung pada sedikit trade" if conc["fragile"] else "  (laba menyebar)")
+        )
     lines.extend(format_capital_readiness_lines(capital_readiness(eval_trades, cfg=cfg, now=now), markdown=True))
     return "\n".join(lines)
 
@@ -536,8 +614,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help=f"pakai tanggal baseline sampling bawaan ({SAMPLING_BASELINE_DATE})",
     )
+    parser.add_argument(
+        "--all-regimes",
+        action="store_true",
+        help="hitung semua trade lintas rezim strategi (default: hanya sejak baseline sampel)",
+    )
     args = parser.parse_args(argv)
-    since = args.since or (SAMPLING_BASELINE_DATE if args.baseline else None)
+    # Default = hanya rezim strategi yang sedang diukur. Angka lintas-rezim mencampur
+    # strategi lama dan baru, sehingga bisa menyesatkan (60 vs 22 pada 2026-12-11).
+    if args.all_regimes:
+        since = args.since
+    else:
+        since = args.since or SAMPLING_BASELINE_DATE
     try:
         parse_since(since)
     except ValueError as exc:
