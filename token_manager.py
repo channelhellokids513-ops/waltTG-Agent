@@ -274,12 +274,23 @@ class TokenManager:
             log.error(f"TokenManager._refresh HTTP {e.response.status_code}: {snippet}")
             if e.response.status_code == 400 and "invalid_grant" in (e.response.text or "").lower():
                 # Race antar-job: token di env kita sudah dibakar job lain yang memegang lock
-                # lebih dulu. Variable mirror berisi token hasil rotasi terakhir -> coba sekali.
-                fallback = read_rotation_mirror()
-                if fallback and fallback != self.refresh_token:
+                # lebih dulu. Variable mirror berisi token hasil rotasi terakhir.
+                #
+                # Dibaca BEBERAPA KALI dengan jeda, bukan sekali: mirror ditulis SETELAH Walt
+                # membalas, jadi ada jendela sempit di mana pembaca sudah gagal tapi penulis
+                # belum selesai menulis. Sekali-baca akan tetap gagal tepat di jendela itu.
+                tried: set[str] = {self.refresh_token}
+                last_exc: Exception | None = None
+                for wait_s in (0.0, 1.5, 3.0):
+                    if wait_s:
+                        time.sleep(wait_s)
+                    fallback = read_rotation_mirror()
+                    if not fallback or fallback in tried:
+                        continue
+                    tried.add(fallback)
                     log.warning(
-                        "TokenManager._refresh: token env basi, memakai token terbaru dari "
-                        f"{ROTATION_MIRROR_VAR} sekali."
+                        f"TokenManager._refresh: token env basi, mencoba token terbaru dari "
+                        f"{ROTATION_MIRROR_VAR} (percobaan {len(tried) - 1})."
                     )
                     self.refresh_token = fallback
                     r = httpx.post(TOKEN_URL, data={
@@ -291,10 +302,13 @@ class TokenManager:
                         return self._persist_rotation(r)
                     snippet = _redact_oauth_snippet(r.text, limit=200)
                     log.error(f"TokenManager._refresh (mirror) HTTP {r.status_code}: {snippet}")
-                    e = httpx.HTTPStatusError(
+                    last_exc = httpx.HTTPStatusError(
                         f"mirror refresh failed: HTTP {r.status_code}",
                         request=r.request, response=r,
                     )
+                if last_exc is not None:
+                    # Simpan untuk konteks pemanggil, tapi tetap laporkan alert di bawah.
+                    log.warning(f"TokenManager._refresh: semua percobaan mirror gagal ({last_exc})")
                 _notify_telegram_safe(
                     f"⚠️ *ALERT OAUTH {md_escape('invalid_grant')}*: refresh token Walt ditolak "
                     "(HTTP 400). "
@@ -336,12 +350,26 @@ class TokenManager:
             # Token lama sudah terbakar; satu-satunya jalan selamat adalah menyimpan token baru
             # (secret GitHub dan/atau .env lokal). allow_refresh() menjamin kita di sini hanya
             # bila persistensi diizinkan.
-            # 1. Update file .env lokal jika ada
-            self._update_local_env(self.refresh_token)
-
-            # 2. Auto-update GitHub Secret jika GH_PAT & GITHUB_REPOSITORY ada
             pat = os.environ.get("GH_PAT")
             repo = os.environ.get("GITHUB_REPOSITORY")
+
+            # 1. CERMINKAN DULU ke Variable yang bisa dibaca. Urutan ini disengaja: Variable
+            # adalah satu-satunya kanal yang bisa dibaca job lain yang mengantre. Bila proses
+            # mati setelah Walt membalas, secret mungkin belum ter-update, tetapi mirror yang
+            # sudah tertulis menyelamatkan job berikutnya dari invalid_grant.
+            if pat and repo:
+                if publish_rotation_mirror(repo, self.refresh_token, pat):
+                    log.info(f"TokenManager: token rotasi dicerminkan ke {ROTATION_MIRROR_VAR}.")
+                else:
+                    log.warning(
+                        f"TokenManager: gagal cerminkan {ROTATION_MIRROR_VAR}; job yang mengantre "
+                        "bisa gagal invalid_grant sampai secret ter-update."
+                    )
+
+            # 2. Update file .env lokal jika ada
+            self._update_local_env(self.refresh_token)
+
+            # 3. Auto-update GitHub Secret (sumber otoritatif untuk job yang start belakangan)
             synced = False
             if pat and repo:
                 synced = update_github_secret(repo, "WALT_REFRESH_TOKEN", self.refresh_token, pat)
@@ -357,18 +385,6 @@ class TokenManager:
                     "tetapi auto-update GitHub Secret gagal atau `GH_PAT` tidak tersedia. "
                     "Harap perbarui secret `WALT_REFRESH_TOKEN` secara manual!"
                 )
-
-            # 3. Cerminkan ke Variable yang BISA DIBACA. Job yang mengantre di concurrency
-            # group membawa secret yang dibekukan saat start; tanpa mirror ini mereka akan
-            # memakai token yang baru saja kita bakar -> `invalid_grant`.
-            if pat and repo:
-                if publish_rotation_mirror(repo, self.refresh_token, pat):
-                    log.info(f"TokenManager: token rotasi dicerminkan ke {ROTATION_MIRROR_VAR}.")
-                else:
-                    log.warning(
-                        f"TokenManager: gagal cerminkan {ROTATION_MIRROR_VAR}; job yang mengantre "
-                        "bisa gagal invalid_grant sampai secret ter-update."
-                    )
 
     def _update_local_env(self, new_token: str):
         env_path = env_file_path()
