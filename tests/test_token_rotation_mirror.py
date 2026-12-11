@@ -111,6 +111,26 @@ def test_publish_mirror_creates_variable_when_absent(monkeypatch):
     assert seen == [("PATCH", "RT1"), ("POST", "RT1")]
 
 
+def test_publish_mirror_handles_already_exists_race(monkeypatch):
+    """Dua job bisa sama-sama mencoba membuat variabel; yang kalah dapat 422 already_exists.
+    Tanpa fallback ke PATCH, mirror gagal dan race invalid_grant berulang."""
+    statuses = []
+
+    def fake_patch(_url, headers=None, json=None, timeout=None):
+        statuses.append("PATCH")
+        # PATCH pertama 404 (belum ada), PATCH kedua (setelah 422) sukses.
+        return _Resp(404) if statuses.count("PATCH") == 1 else _Resp(204)
+
+    def fake_post(_url, headers=None, json=None, timeout=None):
+        statuses.append("POST")
+        return _Resp(422, '{"message":"Variable already exists"}')
+
+    monkeypatch.setattr(tm.httpx, "patch", fake_patch)
+    monkeypatch.setattr(tm.httpx, "post", fake_post)
+    assert tm.publish_rotation_mirror("o/r", "RT1", "pat") is True
+    assert statuses == ["PATCH", "POST", "PATCH"]
+
+
 def test_publish_mirror_absent_credentials_returns_false(monkeypatch):
     monkeypatch.delenv("GH_PAT", raising=False)
     assert tm.publish_rotation_mirror("", "RT1", "") is False
