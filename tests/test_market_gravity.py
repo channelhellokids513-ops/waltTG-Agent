@@ -357,15 +357,18 @@ def test_parity_tool_refuses_to_compare_different_moments():
     assert module._parse_time("bukan waktu") is None
 
 
-def test_parity_tool_template_is_printable(capsys):
-    import subprocess
+def test_parity_tool_template_is_printable(capsys, monkeypatch):
+    import runpy
+    import pytest
 
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "gravity_parity_check.py"), "--template"],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "tolerance_pct" in proc.stdout and "Google Finance" in proc.stdout
+    script = ROOT / "tools" / "gravity_parity_check.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--template"])
+    monkeypatch.setattr(sys, "path", sys.path[:])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "tolerance_pct" in output and "Google Finance" in output
 
 
 def test_scan_payload_is_name_keyed_for_header_reconciliation():

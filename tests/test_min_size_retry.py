@@ -41,7 +41,7 @@ class RetryClient:
     def preview_order(self, contract_id, side, leverage, amount, price, tp=None, sl=None):
         self.preview_margins.append(float(amount))
         return {"ok": True, "confirmationToken": f"tok{len(self.preview_margins)}",
-                "action": {"request": {"autoClose": {"takeProfit": {}, "stopLoss": {}}}}}
+                "action": {"request": {"autoClose": {"takeProfit": {}, "stopLoss": {"priceQuote": str(sl)}}}}}
 
     def execute(self, token):
         self.execute_tokens.append(token)
@@ -53,6 +53,10 @@ class RetryClient:
         # dicatat pada titik yang sama dengan kode produksi: setelah percobaan yang terisi
         self.slippage_calls.append(len(self.execute_tokens))
         return None
+
+    def list_positions(self, statuses=None):
+        # Baseline pra-execute untuk rekonsiliasi: tidak ada posisi terbuka sebelum order.
+        return {"positions": []}
 
 
 def test_retry_sekali_dan_mencatat_margin_yang_pakai(monkeypatch):

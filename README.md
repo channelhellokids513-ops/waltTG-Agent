@@ -102,6 +102,7 @@ Mengatasi limit bursa Walt pada aset berharga tinggi (seperti `NVDA` atau `MSTR`
 ### 6. Zero-Maintenance OAuth Token Auto-Sync
 - Walt OAuth token kadaluarsa secara berkala dan dirotasi oleh bursa.
 - `token_manager.py` secara otomatis mengenkripsi token baru dengan libsodium (`pynacl`) dan meng-update GitHub Secret `WALT_REFRESH_TOKEN` via REST API repository. Bot tidak akan pernah berhenti karena token expired.
+- **Race antar-job (diperbaiki 2026-12-11):** Secret Actions dibekukan saat *job start*. Bila job lain (mis. `risk-monitor`) merotasi token saat job ini masih **mengantre** di concurrency group `walt-trading-account`, env-nya berisi token yang sudah terbakar → Walt menjawab `invalid_grant`. Bukti produksi run `48804850946` (daily-scan `14:40:44Z`) vs `48804810957` (risk-monitor `14:40:22Z`). Karena GitHub tidak menyediakan API baca-secret, hasil rotasi kini **juga** dicerminkan ke repository variable `WALT_REFRESH_TOKEN_LATEST` (bisa dibaca via API) dan `_refresh` mencoba token mirror itu **sekali** sebelum menyerah. Secret tetap ditulis sebagai sumber otoritatif.
 
 ### 7. Autonomous Auto-Compounding & Dynamic Slot Elasticity
 - **Auto-Reinvest:** Mengumpulkan seluruh pendapatan Take Profit dan yield funding harian yang masuk ke kas dompet secara otomatis untuk diputar kembali ke modal trading (*reinvest*).
@@ -151,6 +152,16 @@ Keempat workflow trading (`daily-scan.yml`, `market-execute.yml`, `crypto-execut
 - **Trade-off sadar:** eksekusi workflow diantri, bukan paralel; konsekuensinya `risk-monitor` dapat tertunda maksimum **12 menit** saat mengantre di belakang `daily-scan`, `market-execute`, atau `crypto-execute` (`timeout-minutes: 12`, `JOB_TIMEOUT_MIN=12`, masih memiliki ruang aman di atas `JOB_TIME_GUARD_MIN=6` menit).
 - **Anti-antrean ganda:** `watchdog.yml` memeriksa keberadaan run `risk-monitor.yml` berstatus `queued`/`in_progress` sebelum memicu *fallback dispatch* agar tidak memperpanjang antrean.
 
+### Jeda entry (`ENTRY_PAUSED`)
+
+Set repository variable `ENTRY_PAUSED=true` untuk menghentikan order baru, termasuk adaptive entry dan live probe, tanpa menghentikan risk monitor atau pengelolaan posisi. Watchdog tetap memantau dan dapat memicu ulang risk monitor; entry stale tetap dilaporkan tetapi tidak di-dispatch saat jeda. Nilai `false`, `0`, `no`, `off` (tanpa membedakan kapital), variabel kosong atau tidak diset mengizinkan perilaku lama; nilai lain dianggap jeda. `MAINTENANCE_MODE` tetap membungkam workflow trading dan watchdog untuk pemeliharaan kredensial; jangan gunakan sebagai pengganti jeda entry jika posisi perlu dilindungi.
+
+**Batas bukti stop pasca-fill (2026-12-11).** `perps_list_positions` mengembalikan `auto_close` sebagai `null`, dan tidak ada tool baca lain yang mengekspos stop aktif. Karena itu `autoClose` di **preview** hanya niat order, bukan bukti stop terpasang. Setelah fill, bot kini **meminta konfirmasi eksplisit** `perps_prepare_auto_close_set` (idempoten, level yang sama) dan mencatat `stop_confirmed` pada hasil. Bila konfirmasi gagal, posisi dicatat di `unprotected_positions` (`logs/market_regime.json`), alert Telegram dikirim, dan **entry berikutnya diblokir** sampai entri itu diselesaikan manual (pasang SL atau tutup posisi, lalu hapus entri).
+
+**Hasil execute ambigu.** Transport gagal/HTTP 5xx/timeout **tidak** membuktikan order ditolak. Bot mengambil baseline posisi pra-execute, lalu merekonsiliasi: posisi baru muncul → dianggap **berhasil** (order TIDAK dikirim ulang); tidak ada posisi baru → gagal; pembacaan gagal → `ExecuteOutcomeUnknown` (proses berhenti, bukan menyimpulkan aman).
+
+Variabel workflow dibaca saat job dimulai: mengubahnya tidak menghentikan job/proses yang sudah berjalan atau order yang sudah terkirim. Tunggu run aktif selesai dan verifikasi posisi. Proses lokal harus menerima environment yang sama secara eksplisit.
+
 ### Jendela Pemeliharaan & Pemulihan Kredensial (`MAINTENANCE_MODE`)
 
 GitHub Actions me-rotate `WALT_REFRESH_TOKEN` secara otomatis (± setiap jam) dan menulis ulang GitHub Secret. Karena secret tidak bisa dibaca kembali ke mesin lokal, menjalankan bot secara lokal berbarengan dengan CI dapat memicu tabrakan rotasi (`invalid_grant`).
@@ -177,15 +188,16 @@ Langkah pemeliharaan aman:
    ```bash
    gh secret set WALT_REFRESH_TOKEN
    ```
-6. **Ras antar-konsumen OAuth (TERJADI 2026-11-20 16:00Z, didokumentasikan supaya tidak disalahartikan).**
-   Refresh token bersifat single-use dan `concurrency:` GitHub hanya berlaku **dalam satu workflow** —
-   `risk-monitor` (tiap 10 menit) dengan `market-execute`/`crypto-execute`/dispatch manual bisa start
-   berdekatan. Yang start belakangan membaca secret yang baru saja dibakar konsumen lain → `invalid_grant`.
-   Cirinya: **run yang gagal sendirian, dan ada run OAuth hijau dalam ~15 menit terakhir.** Itu bukan
-   kematian kredensial — siklus berikutnya pulih sendiri, **jangan** melakukan re-auth (re-auth justru
-   membuat `.env` lokal tertinggal satu rotasi). Yang boleh dilakukan: hindari dispatch manual pada
-   menit kelipatan 10 (:00, :10, :20, ...), dan baca alert Telegram — ia kini menyebut dua kemungkinan
-   beserta perintah pembedanya (`gh run list --limit 6`).
+6. **Ras antar-konsumen OAuth (TERJADI 2026-11-20 16:00Z dan 2026-12-11 14:40Z).**
+   Refresh token bersifat single-use. Sejak 2026-12-11 semua workflow trading berbagi concurrency group
+   `walt-trading-account`, tetapi group itu hanya **menyerialkan** eksekusi — job yang mengantre tetap
+   membawa secret yang dibekukan saat *job start*. Pada 2026-12-11 `risk-monitor` merotasi token
+   `14:40:22Z`, lalu `daily-scan` yang baru mulai `14:40:44Z` membaca secret basi dan gagal `invalid_grant`
+   (bukti: run `48804850946` vs `48804810957`). **Mitigasi baru:** hasil rotasi dicerminkan ke variable
+   `WALT_REFRESH_TOKEN_LATEST`, dan `_refresh` mencoba token mirror itu sekali sebelum gagal. Bila masih
+   muncul `invalid_grant`: periksa apakah `WALT_REFRESH_TOKEN_LATEST` ter-update berbarengan — bila tidak,
+   *auto-mirror* gagal karena `GH_PAT` tanpa izin Variables. Cirinya run gagal sendirian sementara ada run
+   OAuth hijau dalam ~15 menit terakhir; itu **bukan** kematian kredensial — **jangan** re-auth.
 7. **Lepas bertahap, jangan sekaligus** (praktik yang terbukti perlu pada 2026-11-20 — sistem yang
    "sudah dibunyikan" langsung membuka jalur order nyata tanpa satu pun siklus pengamatan): set
    `DRY_RUN=true` **sebelum** `MAINTENANCE_MODE=false`, sehingga guard risiko bekerja nyata tetapi
@@ -203,6 +215,17 @@ Langkah pemeliharaan aman:
    `state_warm=true` dari `state_probe`, dan **tidak ada** agregat kegagalan input di Step Summary
    (voter LLM / kalender earnings / webhook riset). Selama masih ada input yang mati, hasil apa pun
    bukan bukti performansi strategi.
+
+   **Prasyarat baru sebelum `MAINTENANCE_MODE=false` (2026-12-11):**
+   - `GH_PAT` harus punya izin **Variables: Read and write** (dipakai `ACCOUNT_LOCK_STATE` **dan**
+     `WALT_REFRESH_TOKEN_LATEST`). Tanpa izin ini, mirror rotasi gagal dan race `invalid_grant`
+     akan berulang.
+   - Pastikan `unprotected_positions` di `logs/market_regime.json` **kosong**. Bila berisi, entry
+     diblokir sampai posisi yang bersangkutan diberi SL atau ditutup.
+   - Setelah `DRY_RUN=true` dan `MAINTENANCE_MODE=false`, amati minimal **3 siklus `risk-monitor`**.
+     Periksa juga log `daily-scan`/`*-execute` untuk baris `invalid_grant`, `OUTCOME TIDAK DIKENAL`,
+     `STOP BELUM TERBUKTI`, atau `ENTRY DIBLOKIR`. Satu pun muncul → kembali ke
+     `MAINTENANCE_MODE=true` dan selesaikan penyebabnya.
 
    **Status 2026-11-20 18:27Z — `DRY_RUN` telah DILEPAS (sistem live).** Ini dilakukan dengan satu
    penyimpangan sadar dari gerbang di atas, dan itu perlu tertulis, bukan dikubur: pada siklus

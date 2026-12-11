@@ -775,7 +775,12 @@ def flush_input_health() -> dict[str, Any]:
         return {}
     total = max(1, _INPUT_PROBED.get("research_assets", 0))
     for context in sorted(_INPUT_FAILURES):
-        _log_failure_summary(context, _INPUT_FAILURES[context], total=total)
+        failures = _INPUT_FAILURES[context]
+        if context == "input.voter_swarm":
+            affected_assets = list(dict.fromkeys(item.split(":", 1)[0] for item in failures))
+            _log_failure_summary(context, affected_assets, total=max(total, len(affected_assets)))
+        else:
+            _log_failure_summary(context, failures, total=total)
     return input_health_snapshot()
 
 
@@ -1186,8 +1191,22 @@ class WaltClient:
         """
         Kirim HTTP POST ke MCP relay dengan retry eksponensial (maks 3 percobaan, jeda 1s lalu 2s)
         untuk error jaringan dan HTTP 429/5xx. Hormati Retry-After (cap 20s) dan pertahankan
-        auto-refresh sekali untuk HTTP 401. Tidak pernah mencetak header Authorization / token.
+        auto-refresh sekali untuk HTTP 401. Execute tidak diulang otomatis karena hasilnya
+        mungkin sudah diterapkan meski respons gagal. Tidak mencetak Authorization / token.
         """
+        if tool_label == "perps_execute_operation":
+            try:
+                r = self.client.post(self.base_url, json=payload, headers=self._headers())
+            except self._RETRYABLE_EXCEPTIONS as exc:
+                raise RuntimeError(
+                    f"Walt MCP execute outcome unknown ({type(exc).__name__}); reconcile before retry"
+                ) from exc
+            if r.status_code >= 400:
+                raise RuntimeError(
+                    f"Walt MCP execute outcome unknown (HTTP {r.status_code}); reconcile before retry"
+                )
+            return r
+
         backoff_delays = (1, 2)
         last_err: str = "unknown error"
 
@@ -2009,13 +2028,19 @@ def _decide_go_nogo_ai(
     elif opp.base_asset in ALLOWED_COMMODITIES:
         return "SKIP", f"Engine 2 belum diaktifkan untuk komoditas ({opp.base_asset})", 0.0
 
+    # Cached research does not persist voter counts; use the research verdict, not count=0.
+    if research is None:
+        return "SKIP", "riset basi / tidak tersedia", 0.0
+    if (str(getattr(research, "news_sentiment", "") or "").strip().lower() not in
+            ("bullish", "bearish", "neutral") or
+            str(getattr(research, "consensus", "") or "").strip().upper() in ("NO_DATA", "NONE", "UNKNOWN")):
+        return "SKIP", "riset AI tidak tersedia / semua voter gagal atau unknown", 0.0
+
     # Engine 2 Saham AS: LONG-ONLY Dip-Buy terverifikasi OOS + wajib riset segar & Earnings H-7
     if is_forecast and opp.base_asset in ALLOWED_STOCKS:
         setup_lbl = opp.forecast_setup or "STOCK_DIP_LONG"
         if opp.side != "long":
             return "SKIP", f"Engine 2 Saham AS hanya mengizinkan LONG dip-buy ({opp.side.upper()} ditolak)", 0.0
-        if research is None:
-            return "SKIP", f"Engine 2 ({setup_lbl}): riset basi / tidak tersedia (E3 wajib untuk Saham AS)", 0.0
         if research.days_to_earnings is not None and research.days_to_earnings <= 7:
             return "SKIP", f"Engine 2 ({setup_lbl}): earnings H-{research.days_to_earnings} -> SKIP", 0.0
         if research.consensus == "NO_DATA" or research.news_sentiment == "unknown":
@@ -2040,8 +2065,6 @@ def _decide_go_nogo_ai(
     # Engine 2 Crypto: Mean-Reversion Fade 2 arah terverifikasi OOS (AI sebagai filter P5/SPLIT/lawan arah)
     if is_forecast:
         setup_lbl = opp.forecast_setup or "ENGINE2_FADE"
-        if research is None:
-            return "GO", f"Engine 2 ({setup_lbl}) sinyal OOS (riset tidak tersedia -> lolos)", 1.0
         p5 = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
         if p5 >= MAX_P5_RISK:
             return "SKIP", f"Engine 2 ({setup_lbl}): katalis risiko tinggi (P5={p5:.2f} >= {MAX_P5_RISK:.2f}) -> SKIP", 0.0
@@ -2068,15 +2091,11 @@ def _decide_go_nogo_ai(
             )
         return "GO", f"Engine 2 ({setup_lbl}) lolos filter AI ({research.news_sentiment} {research.final_score:+.2f})", 1.0
 
-    # Komoditas / Crypto Bluechip: funding & struktur yang memutuskan; AI ikut menilai tetapi
-    # hanya boleh MENURUNKAN (HALF/SKIP), tidak pernah membuat entry baru. (Ronde 8, permintaan
-    # pemilik.) Riset yang HILANG tidak memblokir crypto - beda dengan saham - karena jalur BACA
-    # riset sedang sakit (webhook masih stub): memblokir saat itu berarti berhenti trading diam-diam.
+    # Komoditas / Crypto Bluechip: AI hanya boleh MENURUNKAN (HALF/SKIP),
+    # tidak pernah membuat entry baru.
     if opp.base_asset in ALLOWED_COMMODITIES or opp.base_asset in ALLOWED_CRYPTO:
         label = "crypto bluechip" if opp.base_asset in ALLOWED_CRYPTO else "komoditas"
         base_reason = f"{label}, dynamic TP/SL carry capture"
-        if research is None:
-            return "GO", f"{base_reason} (riset tidak tersedia -> status quo, tidak diblokir)", 1.0
         p5 = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
         if p5 >= MAX_P5_RISK:
             return "SKIP", f"{label}: katalis risiko tinggi (P5={p5:.2f} >= {MAX_P5_RISK:.2f}) -> SKIP", 0.0
@@ -2095,17 +2114,9 @@ def _decide_go_nogo_ai(
                     f"Gemini:{research.gemini_sentiment}) -> proteksi HALF size", 0.5)
         return "GO", f"{base_reason} (riset tidak bertentangan)", 1.0
 
-    # E3: Saham wajib memiliki riset segar (<= max_research_age_hours); jika tidak ada -> SKIP "riset basi"
-    if research is None:
-        return "SKIP", "riset basi", 0.0
-
     # Earnings risk (H-7)
     if research.days_to_earnings is not None and research.days_to_earnings <= 7:
         return "SKIP", f"earnings H-{research.days_to_earnings}", 0.0
-
-    # Ketiadaan Berita / Sentimen Unknown
-    if research.consensus == "NO_DATA" or research.news_sentiment == "unknown":
-        return "HALF", "tidak ada berita/headlines → proteksi HALF size (panen yield funding konservatif)", 0.5
 
     # E2: P5 Risk Catalysts Check (katalis event resiko tinggi >= max_p5_risk -> SKIP)
     p5_risk = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
@@ -2121,9 +2132,6 @@ def _decide_go_nogo_ai(
         return "HALF", f"Swarm Consensus SPLIT (Qwen:{research.qwen_sentiment} vs Gemini:{research.gemini_sentiment}) → proteksi HALF size", 0.5
 
     # Sentiment alignment
-    if research.news_sentiment == "unknown":
-        return "HALF", "sentiment unknown", 0.5
-
     align = (
         (opp.side == "short" and research.news_sentiment == "bearish") or
         (opp.side == "long" and research.news_sentiment == "bullish")
@@ -2397,6 +2405,107 @@ def _plan_fill_reanchor(
     return {"tp": tp, "sl": sl, "drift": drift, "fill": float(fill_price)}
 
 
+def _preview_has_protective_stop(preview: object, side: str, price: float) -> bool:
+    if not isinstance(preview, dict):
+        return False
+    action = preview.get("action")
+    request = action.get("request") if isinstance(action, dict) else None
+    auto_close = request.get("autoClose") if isinstance(request, dict) else None
+    stop = auto_close.get("stopLoss") if isinstance(auto_close, dict) else None
+    if not isinstance(stop, dict) or stop.get("action") == "delete":
+        return False
+    stop_price = _parse_positive_finite_float(stop.get("priceQuote"))
+    reference = _parse_positive_finite_float(price)
+    return bool(stop_price and reference and (
+        (side == "long" and stop_price < reference) or
+        (side == "short" and stop_price > reference)
+    ))
+
+
+def _flag_unprotected_position(opp: "Opportunity", order_id: Optional[str], margin: float) -> None:
+    """Catat posisi yang proteksinya belum terbukti; gerbang entry membacanya (fail-closed).
+
+    Disimpan di state regime karena proses/job berikutnya (crypto-execute/market-execute)
+    berjalan di runner berbeda — variabel modul tidak akan bertahan.
+    """
+    try:
+        state = _load_execution_regime()
+        flags = state.get("unprotected_positions")
+        if not isinstance(flags, dict):
+            flags = {}
+        flags[str(opp.contract_id)] = {
+            "asset": opp.base_asset,
+            "order_id": order_id or "",
+            "margin": round(float(margin), 6),
+            "at": int(time.time()),
+        }
+        state["unprotected_positions"] = flags
+        _save_execution_regime(state)
+    except Exception as exc:
+        # Bahkan pencatatan gagal tidak boleh menyembunyikan bahaya: naikkan ke log error.
+        log.error(
+            f"GAGAL mencatat posisi tanpa proteksi ({opp.base_asset}): {type(exc).__name__} — "
+            "entry berikutnya TIDAK terlindungi gerbang; periksa manual"
+        )
+
+
+def unprotected_positions_block_entry(regime_path: str = "logs/market_regime.json") -> Optional[str]:
+    """Alasan string bila entry harus diblokir karena ada posisi tanpa proteksi terbukti."""
+    try:
+        state = _load_execution_regime(regime_path)
+    except Exception as exc:
+        log.warning(f"unprotected_positions_block_entry: state tak terbaca ({type(exc).__name__})")
+        return None
+    flags = state.get("unprotected_positions")
+    if not isinstance(flags, dict) or not flags:
+        return None
+    assets = ", ".join(
+        str((v or {}).get("asset") or k) for k, v in flags.items() if isinstance(v, dict)
+    ) or "tidak dikenal"
+    return f"posisi tanpa proteksi belum diselesaikan: {assets}"
+
+
+def entry_paused() -> bool:
+    """Unset/empty preserves legacy behavior; only explicit false values permit entry."""
+    value = os.environ.get("ENTRY_PAUSED", "").strip().lower()
+    return value not in ("", "false", "0", "no", "off")
+
+
+class ExecuteOutcomeUnknown(RuntimeError):
+    """Execute sampai ke Walt tetapi hasil akhirnya tidak terbaca.
+
+    Transport gagal, HTTP 5xx, atau timeout TIDAK membuktikan order tidak terisi. Melempar tipe
+    ini (bukan menganggap gagal) adalah invariant: pemanggil WAJIB merekonsiliasi posisi sebelum
+    menyimpulkan apa pun, dan TIDAK boleh mengirim ulang execute tanpa bukti.
+    """
+
+
+def reconcile_open_after_execute(
+    client: "WaltClient",
+    contract_id: int,
+    baseline_ids: set[str],
+) -> Optional[dict]:
+    """Cari posisi open baru untuk `contract_id` yang tidak ada di `baseline_ids`.
+
+    Mengembalikan posisi bila execute sebenarnya BERHASIL meski respons hilang. Mengembalikan
+    None hanya bila pembacaan berhasil DAN tidak ada posisi baru — pembacaan gagal melempar
+    `ExecuteOutcomeUnknown` supaya status tidak pernah diasumsikan aman.
+    """
+    try:
+        resp = client.list_positions(statuses=["open"])
+    except Exception as exc:
+        raise ExecuteOutcomeUnknown(
+            f"reconcile: daftar posisi tak terbaca ({type(exc).__name__}); outcome execute belum pasti"
+        ) from exc
+    for pos in _extract_positions(resp):
+        if int(pos.get("contract_id") or -1) != int(contract_id):
+            continue
+        pid = make_position_dedupe_key(pos)
+        if pid and pid not in baseline_ids:
+            return pos
+    return None
+
+
 def open_position(
     client: WaltClient,
     opp: Opportunity,
@@ -2414,6 +2523,16 @@ def open_position(
     di-retry. Margin yang benar-benar terpakai dicatat di `actual_margin` supaya `deployed`,
     buffer kas, dan Executions_Log presisi.
     """
+    if entry_paused():
+        log.warning("ENTRY_PAUSED: entry dibatalkan")
+        return None
+    unprotected = unprotected_positions_block_entry()
+    if unprotected:
+        log.error(
+            f"ENTRY DIBLOKIR: {unprotected}. Selesaikan proteksi posisi tersebut (pasang SL "
+            "atau tutup) dan hapus entri 'unprotected_positions' di logs/market_regime.json."
+        )
+        return None
     requested_margin = float(margin)
     if resolved is None:
         resolved = resolve_order_margin(client, opp, margin, leverage)
@@ -2446,14 +2565,15 @@ def open_position(
             opp.contract_id, opp.side, leverage, margin, price, tp=tp, sl=sl
         )
     except Exception as e:
-        log.warning(f"{opp.base_asset}: preview with TP/SL gagal ({e}), coba tanpa")
-        preview = client.preview_order(
-            opp.contract_id, opp.side, leverage, margin, price
-        )
+        log.error(f"{opp.base_asset}: preview with TP/SL gagal ({e}); order dibatalkan")
+        return None
 
-    if not preview or not preview.get("ok"):
+    if not isinstance(preview, dict) or not preview.get("ok"):
         risk_detail = preview.get("risk", {}) if isinstance(preview, dict) else preview
         log.error(f"{opp.base_asset}: risk check gagal: {risk_detail}")
+        return None
+    if not _preview_has_protective_stop(preview, opp.side, price) or not preview.get("confirmationToken"):
+        log.error(f"{opp.base_asset}: preview tidak memiliki stop protektif atau token; order dibatalkan")
         return None
 
     if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
@@ -2466,37 +2586,89 @@ def open_position(
 
     token = preview["confirmationToken"]
     applied_margin = margin
+    # Baseline posisi SEBELUM execute: satu-satunya cara membedakan "ditolak" dari
+    # "terisi tapi responsnya hilang" adalah membandingkan posisi open sesudahnya.
     try:
+        baseline_ids = {
+            make_position_dedupe_key(p) for p in _extract_positions(
+                client.list_positions(statuses=["open"]))
+        }
+    except Exception as exc:
+        log.warning(
+            f"{opp.base_asset}: snapshot posisi pra-execute gagal ({type(exc).__name__}); "
+            "entry dibatalkan demi keamanan rekonsiliasi"
+        )
+        return None
+    try:
+        if entry_paused():
+            log.warning("ENTRY_PAUSED: entry dibatalkan sebelum execute")
+            return None
         result = client.execute(token)
     except Exception as exc:
         if not is_min_size_rejection(exc):
-            log.error(f"{opp.base_asset}: execute(token) gagal: {exc}")
-            return None
-        cap = max(requested_margin * 1.5, DEFAULT_MARGIN * 1.5)
-        retry_margin = round(applied_margin * 1.10, 2)
-        if retry_margin > cap:
-            log.error(f"{opp.base_asset}: retry min-size DITOLAK — margin {retry_margin:.2f} "
-                      f"melebihi plafon {cap:.2f}; tidak ada posisi dibuka")
-            return None
-        if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
-            log.warning(f"{opp.base_asset}: retry min-size dibatalkan — sisa waktu job tidak "
-                        f"cukup untuk memasang TP/SL setelahnya")
-            return None
-        log.warning(f"{opp.base_asset}: bursa menolak margin {applied_margin:.2f} "
-                    f"(min-size internal), retry SEKALI dengan {retry_margin:.2f}")
-        try:
-            retry_preview = client.preview_order(
-                opp.contract_id, opp.side, leverage, retry_margin, price, tp=tp, sl=sl)
-            if not retry_preview or not retry_preview.get("ok"):
-                detail = retry_preview.get("risk", {}) if isinstance(retry_preview, dict) else retry_preview
-                log.error(f"{opp.base_asset}: retry min-size preview gagal: {detail}")
+            # Ambigu: transport/5xx/timeout TIDAK membuktikan order ditolak. Rekonsiliasi dulu.
+            reconciled = None
+            try:
+                reconciled = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
+            except ExecuteOutcomeUnknown as unk:
+                log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL — {unk}")
+                raise
+            if reconciled is None:
+                log.error(f"{opp.base_asset}: execute(token) gagal: {exc}")
                 return None
-            result = client.execute(retry_preview["confirmationToken"])
-        except Exception as retry_exc:
-            log.error(f"{opp.base_asset}: retry min-size gagal: {retry_exc}")
-            return None
-        preview = retry_preview
-        applied_margin = retry_margin
+            log.warning(
+                f"{opp.base_asset}: execute gagal di transport TAPI posisi ADA di bursa — "
+                "direkonsiliasi sebagai BERHASIL; order TIDAK akan dikirim ulang"
+            )
+            result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
+            applied_margin = float(reconciled.get("margin_quote") or applied_margin)
+        else:
+            cap = max(requested_margin * 1.5, DEFAULT_MARGIN * 1.5)
+            retry_margin = round(applied_margin * 1.10, 2)
+            if retry_margin > cap:
+                log.error(f"{opp.base_asset}: retry min-size DITOLAK — margin {retry_margin:.2f} "
+                          f"melebihi plafon {cap:.2f}; tidak ada posisi dibuka")
+                return None
+            if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
+                log.warning(f"{opp.base_asset}: retry min-size dibatalkan — sisa waktu job tidak "
+                            f"cukup untuk memasang TP/SL setelahnya")
+                return None
+            log.warning(f"{opp.base_asset}: bursa menolak margin {applied_margin:.2f} "
+                        f"(min-size internal), retry SEKALI dengan {retry_margin:.2f}")
+            reconciled = None
+            try:
+                retry_preview = client.preview_order(
+                    opp.contract_id, opp.side, leverage, retry_margin, price, tp=tp, sl=sl)
+                if not isinstance(retry_preview, dict) or not retry_preview.get("ok"):
+                    detail = retry_preview.get("risk", {}) if isinstance(retry_preview, dict) else retry_preview
+                    log.error(f"{opp.base_asset}: retry min-size preview gagal: {detail}")
+                    return None
+                if not _preview_has_protective_stop(retry_preview, opp.side, price) or not retry_preview.get("confirmationToken"):
+                    log.error(f"{opp.base_asset}: retry preview tanpa stop protektif atau token; dibatalkan")
+                    return None
+                if entry_paused():
+                    log.warning("ENTRY_PAUSED: retry entry dibatalkan sebelum execute")
+                    return None
+                result = client.execute(retry_preview["confirmationToken"])
+            except Exception as retry_exc:
+                reconciled = None
+                try:
+                    reconciled = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
+                except ExecuteOutcomeUnknown as unk:
+                    log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL (retry) — {unk}")
+                    raise
+                if reconciled is None:
+                    log.error(f"{opp.base_asset}: retry min-size gagal: {retry_exc}")
+                    return None
+                log.warning(
+                    f"{opp.base_asset}: retry gagal di transport TAPI posisi ADA di bursa — "
+                    "direkonsiliasi sebagai BERHASIL; order TIDAK akan dikirim ulang"
+                )
+                result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
+                applied_margin = float(reconciled.get("margin_quote") or retry_margin)
+            preview = retry_preview
+            if reconciled is None:
+                applied_margin = retry_margin
 
     if not result or (
         isinstance(result, dict)
@@ -2534,7 +2706,15 @@ def open_position(
     # TP/SL dipasang bila preview tidak membawanya ATAU wajib digeser ke harga fill (K3-2).
     # Cek sisa waktu setelah order terisi hanya untuk warning; order sudah terisi sehingga
     # autoClose WAJIB tetap dicoba sampai selesai (tidak boleh berhenti di tengah).
+    #
+    # BATAS PEMBUKTIAN (jujur, bukan klaim aman): `perps_list_positions` mengembalikan
+    # `auto_close` sebagai null dan tidak ada tool baca lain yang mengekspos stop aktif. Karena
+    # itu satu-satunya bukti yang tersedia adalah konfirmasi `execute` atas `auto_close_set`.
+    # `autoClose` di PREVIEW hanya niat order, bukan bukti stop terpasang. Bila preview membawa
+    # autoClose tetapi fill menyimpang di bawah ambang reanchor, stop yang benar-benar aktif
+    # belum terbukti -> pasang ulang eksplisit (idempoten) agar ada konfirmasi.
     need_autoclose_set = "autoClose" not in preview.get("action", {}).get("request", {})
+    stop_unconfirmed = False
     if need_autoclose_set or reanchor is not None:
         if need_autoclose_set and not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
             rem_min = get_job_remaining_minutes()
@@ -2546,6 +2726,7 @@ def open_position(
             client, opp.contract_id, tp_final, sl_final, opp.base_asset
         )
         if not ac_ok:
+            stop_unconfirmed = True
             if need_autoclose_set:
                 log.error(f"⚠️ POSISI TANPA SL: {opp.base_asset}")
                 send_telegram(f"⚠️ POSISI TANPA SL: {opp.base_asset}")
@@ -2558,6 +2739,27 @@ def open_position(
                 f"   TP/SL digeser ke fill ${reanchor['fill']:.6f} "
                 f"(drift {reanchor['drift']*100:+.2f}% dari harga keputusan ${price:.6f})"
             )
+    else:
+        # Preview membawa autoClose dan drift fill di bawah ambang reanchor. Stop BELUM
+        # terbukti aktif (preview = niat, bukan fill). Pasang eksplisit sekali agar ada
+        # konfirmasi nyata; idempoten karena menetapkan level yang sama.
+        ac_ok = _apply_auto_close_with_retry(
+            client, opp.contract_id, tp_final, sl_final, opp.base_asset
+        )
+        if not ac_ok:
+            stop_unconfirmed = True
+            log.error(
+                f"⚠️ STOP BELUM TERBUKTI: {opp.base_asset} — autoClose preview ada tetapi "
+                "konfirmasi pemasangan gagal; anggap posisi tanpa proteksi"
+            )
+            send_telegram(
+                f"⚠️ STOP BELUM TERBUKTI: {opp.base_asset} — periksa posisi manual di Walt"
+            )
+
+    if stop_unconfirmed:
+        # Fail-closed lintas entry: jangan biarkan proses yang sama menambah posisi baru
+        # selagi ada posisi yang proteksinya belum terbukti.
+        _flag_unprotected_position(opp, order_id, applied_margin)
 
     if isinstance(result, dict):
         result["actual_margin"] = applied_margin
@@ -2567,6 +2769,7 @@ def open_position(
         result["tp_pct"] = tp_pct
         result["price"] = price
         result["fill_price"] = fill_price
+        result["stop_confirmed"] = not stop_unconfirmed
     return result
 
 
@@ -3744,9 +3947,9 @@ def count_go_opportunities(
 ) -> int:
     """
     Hitung jumlah peluang berpotensi / bervonis 'GO':
-    - Jika `researches` diberikan: hitung aset yang vonis aktualnya 'GO' melalui `decide_go_nogo`
-      (saham yang belum memiliki cache riset namun memenuhi >= MIN_FUNDING_DAILY tetap dihitung
-      sebagai kandidat potensial sebelum riset dijalankan).
+    - Jika `researches` diberikan: hitung vonis aktual 'GO' melalui `decide_go_nogo`.
+      Kandidat tanpa cache dihitung sebagai potensi untuk menentukan anggaran riset,
+      bukan sebagai izin entry; keputusan entry tetap membutuhkan riset yang valid.
     - Jika `researches` None: hitung jumlah peluang yang memenuhi |funding_daily| >= MIN_FUNDING_DAILY.
     """
     qualifying = [
@@ -3759,7 +3962,7 @@ def count_go_opportunities(
     go_total = 0
     for o in qualifying:
         res = researches.get(o.base_asset)
-        if res is None and o.base_asset in ALLOWED_STOCKS:
+        if res is None:
             go_total += 1
             continue
         verdict, _, _ = decide_go_nogo(o, res)
@@ -4028,8 +4231,17 @@ def check_daily_circuit_breaker(
     Risk monitor tetap berjalan normal.
     Return (tripped, reason).
     """
-    if total_equity <= 0:
-        return False, "OK"
+    try:
+        equity_val = float(total_equity)
+    except (TypeError, ValueError):
+        equity_val = float("nan")
+    if not math.isfinite(equity_val) or equity_val <= 0:
+        # Gagal-tertutup: ekuitas tak terbaca/tidak valid bukan bukti "tidak ada rugi".
+        # Mengembalikan OK di sini berarti pembatas rugi tidak pernah bisa aktif ketika data
+        # saldo rusak — justru saat paling berbahaya. Entry dihentikan sampai data pulih.
+        return True, (
+            f"ekuitas tidak valid ({total_equity!r}) — entry dihentikan sampai saldo terbaca"
+        )
     now = now_utc or datetime.now(timezone.utc)
     today_utc = now.strftime("%Y-%m-%d")
     lim = DAILY_LOSS_LIMIT_PCT if limit_pct is None else float(limit_pct)
@@ -4860,6 +5072,9 @@ def _maybe_run_adaptive_executions(
     (30 menit pada Gear 3 / 60 menit pada Gear 2 / 120 menit pada Gear 1) berdasarkan parameter funding
     dan ketersediaan slot posisi.
     """
+    if entry_paused():
+        log.info("ENTRY_PAUSED: adaptive execution dilewati; monitoring tetap aktif")
+        return []
     state = _load_execution_regime(regime_path)
     now = time.time()
 
@@ -5689,16 +5904,21 @@ def scan_with_research(
 
     if auto_execute:
         existing = {"positions": []}
+        position_check_failed = False
         try:
             existing = client.list_positions(statuses=["open"])
+            if not isinstance(existing, dict) or not isinstance(existing.get("positions"), list):
+                raise ValueError("invalid open positions response")
             existing_contracts = {
                 p["contract_id"]
-                for p in existing.get("positions", [])
+                for p in existing["positions"]
                 if str(p.get("status", "open")).lower() in ("open", "active")
             }
         except Exception as e:
-            log.warning(f"Gagal fetch existing positions: {e}")
+            log.warning(f"Gagal fetch existing positions: {e}; lewati pembukaan demi keamanan")
+            existing = {"positions": []}
             existing_contracts = set()
+            position_check_failed = True
 
         total_equity = get_total_equity(accounts, existing)
         active_slot_count = len(existing_contracts)
@@ -5721,6 +5941,8 @@ def scan_with_research(
         cold_allowed, cold_reason = check_cold_state_entry_gate()
         if not cold_allowed:
             _notify_cold_state_once(cold_reason)
+            raw_opps = []
+        if position_check_failed:
             raw_opps = []
         for opp_idx, opp in enumerate(raw_opps):
             if active_slot_count >= max_slots:
@@ -6116,9 +6338,11 @@ def market_execute(
     existing = {"positions": []}
     try:
         existing = client.list_positions(statuses=["open"])
+        if not isinstance(existing, dict) or not isinstance(existing.get("positions"), list):
+            raise ValueError("invalid open positions response")
         open_contract_ids = {
             p["contract_id"]
-            for p in existing.get("positions", [])
+            for p in existing["positions"]
             if str(p.get("status", "open")).lower() in ("open", "active")
         }
         log.info(
@@ -6127,6 +6351,7 @@ def market_execute(
         )
     except Exception as exc:
         log.warning(f"Pemeriksaan posisi awal gagal: {exc}; lewati pembukaan demi keamanan")
+        existing = {"positions": []}
         position_check_failed = True
 
     # Dynamic Slot Elasticity berbasis Total Ekuitas (available + margin open positions)
@@ -7403,8 +7628,7 @@ def load_local_env(path: str = ".env") -> dict[str, bool]:
 def cli_account_lock_enter(command: str) -> Optional[str]:
     """Genggam kunci dua-arah akun untuk perintah CLI yang menyentuh token Walt/OAK.
 
-    `stats` hanya membaca ledger lokal -> tanpa lock. Fail-open: kegagalan backend
-    lock TIDAK pernah menghentikan kerja trading (lihat account_lock.acquire).
+    `stats` hanya membaca ledger lokal -> tanpa lock. Kegagalan lock menghentikan perintah.
     """
     if command == "stats":
         return None
@@ -7412,9 +7636,12 @@ def cli_account_lock_enter(command: str) -> Optional[str]:
     holder = f"{prefix}:{command}"
     ok, why = account_lock.acquire(holder, ttl_sec=1800, wait_sec=300)
     if not ok:
-        log.warning(f"🔐 [ACCOUNT-LOCK] {why} — lanjut best-effort; proses lain mungkin masih aktif")
-    elif why not in ("acquired", "disabled"):
-        log.info(f"🔐 [ACCOUNT-LOCK] {why} — berjalan tanpa lock")
+        raise SystemExit(f"🔐 [ACCOUNT-LOCK] {why} — perintah dibatalkan; lock akun tidak diperoleh")
+    if why == "disabled":
+        log.warning("🔐 [ACCOUNT-LOCK] ACCOUNT_LOCK dinonaktifkan secara eksplisit; berjalan tanpa proteksi akun")
+        return None
+    if why != "acquired":
+        raise SystemExit(f"🔐 [ACCOUNT-LOCK] hasil tidak dikenal ({why}); perintah dibatalkan")
     return holder
 
 

@@ -91,10 +91,10 @@ def test_race_lost_on_readback_fails_acquire(backend, monkeypatch):
     assert not ok and "contested" in why
 
 
-def test_backend_unreadable_fails_open(backend, monkeypatch):
+def test_backend_unreadable_fails_closed(backend, monkeypatch):
     monkeypatch.setattr(al, "_read_state", lambda: (None, "backend_error"))
     ok, why = al.acquire("telegram", ttl_sec=60, wait_sec=0)
-    assert ok and why == "backend_error"
+    assert not ok and why == "backend_error"
     assert al.peek() is None
 
 
@@ -156,20 +156,32 @@ def test_cli_account_lock_helpers(backend, monkeypatch):
     assert len([s for s in seen if s[0] == "acquire"]) == 1  # stats tanpa lock
 
 
-def test_cli_lock_warns_but_proceeds_when_held(backend, monkeypatch):
-    # acquire gagal (telegram memegang lock) -> CLI tetap jalan BEST-EFFORT dengan warning;
-    # release di akhir harus no-op karena kita tidak pernah memegang lease.
-    monkeypatch.setattr(al, "acquire", lambda holder, ttl_sec, wait_sec=0.0, settle_sec=1.2:
-                        (False, "held:telegram"))
-    released = []
-    monkeypatch.setattr(al, "release", lambda holder: released.append(holder))
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+@pytest.mark.parametrize("reason", ["held:telegram", "contested:telegram", "backend_error", "backend_unavailable"])
+def test_cli_lock_denial_stops_command(backend, monkeypatch, reason):
+    monkeypatch.setattr(al, "acquire", lambda *args, **kwargs: (False, reason))
+    with pytest.raises(SystemExit, match="perintah dibatalkan"):
+        walt_bot.cli_account_lock_enter("market_execute")
+    assert walt_bot.cli_account_lock_enter("stats") is None
 
-    holder = walt_bot.cli_account_lock_enter("market_execute")
-    assert holder == "ci:market_execute"
-    walt_bot.cli_account_lock_exit(holder)
-    # release NO-OP aman: lease tidak pernah kita pegang -> state telegram tak tersentuh
-    assert released == ["ci:market_execute"]
+
+def test_cli_disabled_warns_and_has_no_lease(backend, monkeypatch, caplog):
+    monkeypatch.setenv("ACCOUNT_LOCK", "off")
+    assert walt_bot.cli_account_lock_enter("monitor") is None
+    assert "dinonaktifkan secara eksplisit" in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["initial", "write", "readback", "waiting"])
+def test_backend_failure_at_each_stage_fails_closed(backend, monkeypatch, stage):
+    reads = iter(([({}, ""), (None, "backend_error")] if stage == "readback" else
+                  [({"holder": "other", "acquired_at": time.time(), "ttl_sec": 60}, ""),
+                   (None, "backend_error")] if stage == "waiting" else
+                  [(None, "backend_unavailable")] if stage == "initial" else [({}, "")]))
+    monkeypatch.setattr(al, "_read_state", lambda: next(reads))
+    if stage == "write":
+        monkeypatch.setattr(al, "_write_state", lambda value: (False, "backend_error"))
+    ok, reason = al.acquire("telegram", 60, wait_sec=1, settle_sec=0)
+    assert not ok and reason in ("backend_error", "backend_unavailable")
+    assert "telegram" not in al._LEASES
 
 
 def test_write_state_404_fallback_posts_to_collection_endpoint(monkeypatch):
