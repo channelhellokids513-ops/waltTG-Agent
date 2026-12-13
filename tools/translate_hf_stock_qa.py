@@ -63,7 +63,7 @@ from import_hf_stock_qa import (  # noqa: E402
 from training_data import validate_training_jsonl_line  # noqa: E402
 
 HF_API = "https://datasets-server.huggingface.co/rows"
-DASHSCOPE_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+DASHSCOPE_BASE = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 PAGE_SIZE = 100  # batas maksimal endpoint /rows
 
 # Diubah lewat --base-url / --api-key-env agar mudah berpindah provider tanpa edit kode.
@@ -108,6 +108,7 @@ def _load_env_file() -> None:
     """Ambil kunci API dari .env bila belum ada di environment (tanpa menimpa)."""
     for key in (
         "DASHSCOPE_API_KEY",
+        "DASHSCOPE_BASE_URL",
         "DASHSCOPE_MODEL",
         "DASHSCOPE_API_GEMINI_KEY",
         "GEMINI_BASE_URL",
@@ -490,8 +491,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     _load_env_file()
     global _BASE_URL, _API_KEY_ENV
-    if args.base_url.strip():
-        _BASE_URL = args.base_url.strip()
+    _BASE_URL = (
+        args.base_url.strip()
+        or (os.environ.get("DASHSCOPE_BASE_URL") or "").strip()
+        or DASHSCOPE_BASE
+    ).rstrip("/")
     if args.api_key_env.strip():
         _API_KEY_ENV = args.api_key_env.strip()
     model = args.model.strip() or os.environ.get("DASHSCOPE_MODEL", "glm-5.3-prime").strip()

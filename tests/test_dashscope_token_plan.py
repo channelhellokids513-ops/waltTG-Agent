@@ -184,3 +184,23 @@ def test_semua_workflow_meneruskan_dashscope_base_dan_agg_fallback():
             merged.get("DASHSCOPE_MODEL_V4_GLM", "")
         ), f"{nama}: wajib meneruskan DASHSCOPE_MODEL_V4_GLM dari vars.DASHSCOPE_MODEL_V4_GLM"
 
+
+def test_translate_tool_dan_env_example_memakai_token_plan_base_url():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_test_translate_tp",
+        Path("tools/translate_hf_stock_qa.py"),
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    expected = llm_research.DASHSCOPE_TOKEN_PLAN_BASE
+    assert expected == "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+    assert mod.DASHSCOPE_BASE == expected
+
+    env_ex = Path(".env.example").read_text(encoding="utf-8")
+    assert f"DASHSCOPE_BASE_URL={expected}" in env_ex
+
+
