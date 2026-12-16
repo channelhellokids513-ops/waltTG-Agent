@@ -190,3 +190,61 @@ def test_workflow_default_agg_consistent_glm_5_3() -> None:
             if step.get("run"):
                 merged.update(step.get("env") or {})
         assert "'glm-5.3'" in str(merged.get("DASHSCOPE_MODEL_AGG", "")), f"{nama}: default AGG harus glm-5.3"
+
+
+def test_qwen_client_token_plan_enable_thinking_policy_and_400_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DASHSCOPE_BASE_URL", raising=False)
+    monkeypatch.delenv("DASHSCOPE_DISABLE_THINKING", raising=False)
+
+    seen_payloads: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if body.get("model") == "strict-thinking-model" and "enable_thinking" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"code": "invalid_parameter_error", "message": "enable_thinking restricted to True"}},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    qc = llm_research.QwenClient(api_key="sk-sp-dummy")
+    qc.client = httpx.Client(
+        base_url=llm_research.DASHSCOPE_TOKEN_PLAN_BASE,
+        transport=httpx.MockTransport(_handler),
+    )
+
+    # 1. qwen3.8-flash & deepseek-v4-flash-0731: kirim enable_thinking=False
+    assert qc.chat_json([{"role": "user", "content": "hi"}], model="qwen3.8-flash") == {"ok": True}
+    assert seen_payloads[-1].get("enable_thinking") is False
+
+    assert qc.chat_json([{"role": "user", "content": "hi"}], model="deepseek-v4-flash-0731") == {"ok": True}
+    assert seen_payloads[-1].get("enable_thinking") is False
+
+    # 2. glm-5.3: JANGAN kirim enable_thinking=False (menghindari HTTP 400)
+    assert qc.chat_json([{"role": "user", "content": "hi"}], model="glm-5.3") == {"ok": True}
+    assert "enable_thinking" not in seen_payloads[-1]
+
+    # 3. Model baru yang menolak enable_thinking=False -> auto retry tanpa parameter tsb
+    seen_payloads.clear()
+    assert qc.chat_json([{"role": "user", "content": "hi"}], model="strict-thinking-model") == {"ok": True}
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("enable_thinking") is False
+    assert "enable_thinking" not in seen_payloads[1]
+
+    # 4. Opt-out via env DASHSCOPE_DISABLE_THINKING=false
+    monkeypatch.setenv("DASHSCOPE_DISABLE_THINKING", "false")
+    assert qc.chat_json([{"role": "user", "content": "hi"}], model="qwen3.8-flash") == {"ok": True}
+    assert "enable_thinking" not in seen_payloads[-1]
+
+    # 5. Non-Token-Plan base URL: perilaku lama tetap utuh (tidak menambahkan enable_thinking)
+    monkeypatch.delenv("DASHSCOPE_DISABLE_THINKING", raising=False)
+    std_base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    qc_std = llm_research.QwenClient(api_key="sk-std-dummy", base_url=std_base)
+    qc_std.client = httpx.Client(
+        base_url=std_base,
+        transport=httpx.MockTransport(_handler),
+    )
+    assert qc_std.chat_json([{"role": "user", "content": "hi"}], model="qwen3.8-flash") == {"ok": True}
+    assert "enable_thinking" not in seen_payloads[-1]
+
