@@ -381,7 +381,7 @@ def capital_readiness(
 
     checks_a = [
         {
-            "label": f"Gerbang edge ({g['realized']['n']}/{EDGE_MIN_TRADES} trade, exp=${g['realized']['expectancy']:+.4f}, PF_ex={pf_lbl})",
+            "label": f"Gerbang edge ({g['realized']['n']}/{EDGE_MIN_TRADES} trade, exp=${g['realized']['expectancy']:+.4f}, PF ex-top={pf_lbl})",
             "passed": edge_ok,
         },
         {

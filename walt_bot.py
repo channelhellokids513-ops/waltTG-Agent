@@ -6571,12 +6571,17 @@ def market_execute(
             continue
         is_forecast = getattr(opp, "signal_source", "funding") == "price_forecast"
         if opp.base_asset in RESEARCH_ELIGIBLE or is_forecast:
-            if opp.base_asset in cached_researches:
-                cached = cached_researches[opp.base_asset]
+            cached = cached_researches.get(opp.base_asset)
+            if cached is not None and _lr.is_usable_research(cached):
                 log.info(f"  ✓ Pakai riset spreadsheet {opp.base_asset}: skor {cached.final_score:+.2f}, sentimen {cached.news_sentiment}")
                 researches[opp.base_asset] = cached
             elif (qwen or gemini) and otf_research_calls < max_otf_calls and (
                     full_research_gear3 or opp.base_asset in ALLOWED_STOCKS or opp.base_asset in crypto_research or is_forecast):
+                if cached is not None:
+                    log.info(
+                        f"  ♻️ Cache spreadsheet {opp.base_asset} tidak layak "
+                        f"(sentimen={getattr(cached, 'news_sentiment', '?')}, consensus={getattr(cached, 'consensus', '?')}) — riset ulang on-the-fly."
+                    )
                 try:
                     otf_research_calls += 1
                     log.info(

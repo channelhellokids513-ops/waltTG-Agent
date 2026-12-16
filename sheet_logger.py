@@ -706,6 +706,7 @@ def log_execution(executions: list[dict], filepath: str = "logs/executions_histo
                 "sheet": "Executions_Log",
                 "header": EXECUTIONS_LOG_HEADERS,
                 "rows": rows,
+                "dedupe": {"field": "Order ID", "scan_rows": 500},
             },
             webhook_url,
         )
@@ -1168,7 +1169,7 @@ def _research_from_row(item: dict[str, str]) -> Any:
     Kolom `balance_usdc` sengaja TIDAK dibaca ke objek: repo dan log CI publik, dan tidak ada
     jalur riset yang membutuhkan saldo.
     """
-    from llm_research import Research
+    from llm_research import Research, is_usable_research
 
     score = 0.0
     raw_score = str(item.get("swarm_score", "0") or "").replace("+", "")
@@ -1306,8 +1307,9 @@ def fetch_latest_research_from_gviz(
     researches: dict[str, Any] = {}
     stats: dict[str, Any] = {
         "baris": len(rows) - 1, "segar": 0, "basi": 0,
-        "waktu_tidak_dikenali": 0, "tanpa_asset": 0, "terbaru": None,
+        "waktu_tidak_dikenali": 0, "tanpa_asset": 0, "tidak_layak": 0, "terbaru": None,
     }
+    from llm_research import is_usable_research
     terbaru: Optional[datetime] = None
     for row in rows[1:]:
         item = {
@@ -1327,9 +1329,13 @@ def fetch_latest_research_from_gviz(
         if not _is_research_fresh(item.get("timestamp_utc"), max_age_hours, now_utc=now_utc):
             stats["basi" if dt is not None else "waktu_tidak_dikenali"] += 1
             continue
+        candidate = _research_from_row(item)
+        if not is_usable_research(candidate):
+            stats["tidak_layak"] += 1
+            continue
         stats["segar"] += 1
-        # baris berikutnya menimpa: urutan tab = kronologis, jadi yang tersisa = paling baru
-        researches[asset] = _research_from_row(item)
+        # baris berikutnya menimpa: urutan tab = kronologis, jadi yang tersisa = paling baru & layak
+        researches[asset] = candidate
 
     stats["terbaru"] = terbaru.isoformat() if terbaru else None
     _gviz_scan_stats.clear()
@@ -1375,7 +1381,7 @@ def fetch_latest_research_from_sheet(
     Mengabaikan riset yang lebih tua dari `max_research_age_hours` (sumber default:
     strategy_config.DEFAULT_RESEARCH_AGE_HOURS, terikat kadens daily-scan).
     """
-    from llm_research import Research
+    from llm_research import Research, is_usable_research
     from strategy_config import DEFAULT_RESEARCH_AGE_HOURS
     _set_research_source("")
     if max_age_hours is None:
@@ -1401,6 +1407,7 @@ def fetch_latest_research_from_sheet(
                     data = res.get("data", {})
                     researches: dict[str, Research] = {}
                     stale_skipped = 0
+                    unusable_skipped = 0
                     for asset, item in data.items():
                         item = _normalize_research_item(item)
                         if not _is_research_fresh(item.get("timestamp"), max_age_hours, now_utc=now_utc):
@@ -1432,7 +1439,7 @@ def fetch_latest_research_from_sheet(
                                 except Exception as e:
                                     log.warning(f"fetch_latest_research_from_sheet gagal parse {p_key} {asset} ({type(e).__name__}): {e}")
 
-                        researches[asset] = Research(
+                        candidate = Research(
                             ticker=asset,
                             days_to_earnings=None,
                             news_sentiment=sent,
@@ -1445,8 +1452,14 @@ def fetch_latest_research_from_sheet(
                             vendor_alignment=str(item.get("vendor_alignment") or "both_agree"),
                             p1_to_p7_scores=p1_to_p7,
                         )
+                        if not is_usable_research(candidate):
+                            unusable_skipped += 1
+                            continue
+                        researches[asset] = candidate
                     if stale_skipped:
                         log.info(f"⏳ {stale_skipped} data riset dari Webhook diabaikan karena basi (> {max_age_hours:.1f} jam).")
+                    if unusable_skipped:
+                        log.info(f"🚫 {unusable_skipped} data riset dari Webhook diabaikan karena tidak layak (unknown/NONE/NO_DATA).")
                     if researches:
                         _set_research_source("webhook")
                         _record_ledger_status(RESEARCH_READ_SHEET, "ok", f"{len(researches)} aset segar dari webhook")
@@ -1489,6 +1502,7 @@ def fetch_latest_research_from_sheet(
                 reader = csv.DictReader(f)
                 researches = {}
                 stale_skipped = 0
+                unusable_skipped = 0
                 for row in reader:
                     asset = row.get("asset", "").strip().upper()
                     if not asset:
@@ -1522,7 +1536,7 @@ def fetch_latest_research_from_sheet(
                             except Exception as e:
                                 log.warning(f"fetch_latest_research_from_sheet(csv) gagal parse {col_k} {asset} ({type(e).__name__}): {e}")
 
-                    researches[asset] = Research(
+                    candidate = Research(
                         ticker=asset,
                         days_to_earnings=None,
                         news_sentiment=sent,
@@ -1535,8 +1549,14 @@ def fetch_latest_research_from_sheet(
                         vendor_alignment=row.get("vendor_alignment", "both_agree"),
                         p1_to_p7_scores=p1_to_p7,
                     )
+                    if not is_usable_research(candidate):
+                        unusable_skipped += 1
+                        continue
+                    researches[asset] = candidate
                 if stale_skipped:
                     log.info(f"⏳ {stale_skipped} baris riset CSV lokal diabaikan karena basi (> {max_age_hours:.1f} jam).")
+                if unusable_skipped:
+                    log.info(f"🚫 {unusable_skipped} baris riset CSV lokal diabaikan karena tidak layak (unknown/NONE/NO_DATA).")
                 if researches:
                     prev_status = get_research_read_status()  # status jalur webhook, sebelum ditimpa
                     _set_research_source("local_csv")

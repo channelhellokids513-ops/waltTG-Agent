@@ -268,7 +268,7 @@ def test_diagnosis_ikut_muncul_di_status_detail_dan_terbersihkan_saat_sukses(mon
     assert "diagnosa=deployment_tanpa_doGet" in sheet_logger.get_research_read_detail()
 
     fresh = datetime.now(timezone.utc).isoformat()
-    ok = _Resp(200, {"status": "success", "data": {"NVDA": {"timestamp": fresh}}})
+    ok = _Resp(200, {"status": "success", "data": {"NVDA": {"timestamp": fresh, "sentiment": "bullish", "consensus": "STRONG"}}})
     monkeypatch.setattr(sheet_logger.httpx, "get", lambda url, **k: ok)
     sheet_logger.fetch_latest_research_from_sheet(
         webhook_url="https://example.invalid/exec", csv_path="logs/_tidak_ada_r7.csv"
