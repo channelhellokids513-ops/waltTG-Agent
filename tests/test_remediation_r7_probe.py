@@ -328,6 +328,8 @@ def test_statistik_gviz_membedakan_basi_dari_waktu_tak_dikenal(monkeypatch):
     baris_aneh[0] = "beberapa waktu lalu"
     baris_segar = ["", "", "", "SPY"] + [""] * 15
     baris_segar[0] = _ts(-1)
+    baris_segar[8] = "bullish"
+    baris_segar[9] = "STRONG"
     rows = [HEADER_CANTIK, baris_basi, baris_aneh, baris_segar]
     monkeypatch.setattr(sheet_logger, "fetch_sheet_csv_rows_ex", lambda name, **kw: (rows, "ok"))
 

@@ -65,6 +65,11 @@ _CRYPTO_TICKER_TO_OAK_ID: dict[str, str] = {
     "VVV": "venice-token",
     "DOGE": "dogecoin",
     "ADA": "cardano",
+    "XMR": "monero",
+    "ZEC": "zcash",
+    "MON": "monad",
+    "ZRO": "layerzero",
+    "ENA": "ethena",
 }
 
 try:
@@ -682,7 +687,8 @@ def fetch_oak_market_context(
         except Exception as exc:
             out["errors"].append(f"get_hyperliquid_smart_money:{type(exc).__name__}")
 
-    _ASSET_CACHE[sym] = (now, dict(out))
+    if out.get("available") and (out.get("asset_data") or not out.get("errors")):
+        _ASSET_CACHE[sym] = (now, dict(out))
     return out
 
 

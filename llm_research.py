@@ -163,10 +163,24 @@ for _m in (MODEL_AGG_CLASSAI, MODEL_AGG_CLASSAI_FALLBACK, MODEL_V4):
 SINGLE_ANALYST_DASHSCOPE_FALLBACK: list[str] = ["glm-5.2-fast-preview", "qwen-plus", "qwen-flash"]
 
 _NO_EARNINGS_TICKERS = {
-    "SPY", "QQQ", "IWM", "DIA", "XAU", "XAG", "CL", "HG", "NG",
+    "SPY", "QQQ", "IWM", "DIA", "XAU", "XAG", "CL", "HG", "NG", "PAXG",
     "BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "AVAX", "AAVE",
     "SUI", "NEAR", "HYPE", "VVV", "DOGE", "ADA", "LIT",
+    "XMR", "ZEC", "MON", "ZRO", "ENA", "GRAM", "ARB", "OP", "LTC", "UNI", "DOT", "ATOM",
 }
+
+
+def is_usable_research(research: Optional[Any]) -> bool:
+    """True hanya jika riset memiliki sentimen & konsensus yang layak dipakai (bukan unknown/NONE/NO_DATA)."""
+    if research is None:
+        return False
+    sentiment = str(getattr(research, "news_sentiment", "") or "").strip().lower()
+    if sentiment not in ("bullish", "bearish", "neutral"):
+        return False
+    consensus = str(getattr(research, "consensus", "") or "").strip().upper()
+    if consensus in ("NO_DATA", "NONE", "UNKNOWN"):
+        return False
+    return True
 
 
 def get_research_mode() -> Literal["oak_single", "swarm"]:
@@ -348,16 +362,32 @@ class QwenClient:
             r = _do_post(req_payload)
 
             # Fallback otomatis V1 -> V2 dan V4 GLM -> V3 GLM saat 404/429 upstream.
+            tried_models: set[str] = {str(req_payload.get("model") or "")}
             if r.status_code in (404, 429) and req_payload.get("model") == MODEL_V1:
                 reason = "rate limited (429)" if r.status_code == 429 else "model not found (404)"
                 log.warning(f"Qwen model {MODEL_V1} {reason}. Fallback ke {MODEL_V2}...")
                 req_payload["model"] = MODEL_V2
+                tried_models.add(MODEL_V2)
                 r = _do_post(req_payload)
             elif r.status_code in (404, 429) and req_payload.get("model") == MODEL_V4_GLM and MODEL_V3_GLM != MODEL_V4_GLM:
                 reason = "rate limited (429)" if r.status_code == 429 else "model not found (404)"
                 log.warning(f"GLM model {MODEL_V4_GLM} {reason}. Fallback ke {MODEL_V3_GLM}...")
                 req_payload["model"] = MODEL_V3_GLM
+                tried_models.add(MODEL_V3_GLM)
                 r = _do_post(req_payload)
+
+            # Jika masih 404 di Token Plan (mis. model voter belum ada di katalog Token Plan),
+            # coba model lain dari AGGREGATOR_MODEL_CHAIN yang belum dicoba.
+            if r.status_code == 404 and self._is_token_plan():
+                for alt_model in AGGREGATOR_MODEL_CHAIN:
+                    if not alt_model or alt_model in tried_models:
+                        continue
+                    log.warning(f"Token Plan model {req_payload.get('model')} 404. Fallback ke {alt_model}...")
+                    req_payload["model"] = alt_model
+                    tried_models.add(alt_model)
+                    r = _do_post(req_payload)
+                    if r.status_code != 404:
+                        break
 
             r.raise_for_status()
             data = r.json()
@@ -536,6 +566,7 @@ class GeminiClient:
 _CRYPTO_NEWS_TICKERS: frozenset[str] = frozenset({
     "BTC", "ETH", "SOL", "BNB", "XRP", "AVAX", "SUI", "LINK", "NEAR", "AAVE",
     "ARB", "OP", "DOGE", "ADA", "DOT", "ATOM", "LTC", "UNI", "APT", "SEI", "HYPE",
+    "XMR", "ZEC", "MON", "ZRO", "ENA",
 })
 
 
