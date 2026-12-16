@@ -324,6 +324,26 @@ class QwenClient:
     def _is_token_plan(self) -> bool:
         return "token-plan" in (self.base_url or "").lower()
 
+    @staticmethod
+    def _supports_disable_thinking(model_name: str) -> bool:
+        """Model Token Plan non-GLM (qwen3.8-flash, deepseek-v4-flash-0731) mendukung
+        enable_thinking=False (4-5x lebih cepat & bebas ReadTimeout), sedangkan keluarga
+        GLM-5.x mewajibkan enable_thinking=True dan menolak False dengan HTTP 400."""
+        low = str(model_name or "").strip().lower()
+        if not low:
+            return False
+        if low.startswith("glm"):
+            return False
+        return True
+
+    def _should_disable_thinking(self, model_name: str) -> bool:
+        if not self._is_token_plan():
+            return False
+        flag = os.getenv("DASHSCOPE_DISABLE_THINKING", "true").strip().lower()
+        if flag in ("0", "false", "no", "off"):
+            return False
+        return self._supports_disable_thinking(model_name)
+
     def chat_json(
         self,
         messages: list[dict],
@@ -351,12 +371,31 @@ class QwenClient:
         if timeout is not None:
             post_kwargs["timeout"] = float(timeout)
 
-        def _do_post(req_payload: dict[str, Any]) -> Any:
+        def _send_once(req_payload: dict[str, Any]) -> Any:
             post_kwargs["json"] = req_payload
             if is_real_http:
                 with _DASHSCOPE_SEMAPHORE:
                     return self.client.post("/chat/completions", **post_kwargs)
             return self.client.post("/chat/completions", **post_kwargs)
+
+        def _do_post(req_payload: dict[str, Any]) -> Any:
+            model_name = str(req_payload.get("model") or "")
+            if self._should_disable_thinking(model_name):
+                req_payload["enable_thinking"] = False
+            else:
+                req_payload.pop("enable_thinking", None)
+
+            r = _send_once(req_payload)
+            if r.status_code == 400 and "enable_thinking" in req_payload:
+                err_text = str(getattr(r, "text", "") or "").lower()
+                if "enable_thinking" in err_text or "thinking" in err_text:
+                    log.info(
+                        "Token Plan model %s menolak enable_thinking=False (400); retry tanpa parameter tersebut.",
+                        model_name,
+                    )
+                    req_payload.pop("enable_thinking", None)
+                    r = _send_once(req_payload)
+            return r
 
         def _post_and_parse(req_payload: dict[str, Any]) -> dict[str, Any]:
             r = _do_post(req_payload)
