@@ -60,7 +60,12 @@ def _dip_candles(n: int = 160, base: float = 100.0, drop_bars: int = 5, step_dro
     return candles
 
 
-def _rally_candles(n: int = 160, base: float = 100.0) -> list[dict]:
+def _rally_candles(
+    n: int = 160,
+    base: float = 100.0,
+    *,
+    with_rejection: bool = False,
+) -> list[dict]:
     candles = _flat_candles(n, base=base)
     px = candles[-7]["c"]
     for j in range(len(candles) - 6, len(candles)):
@@ -75,6 +80,19 @@ def _rally_candles(n: int = 160, base: float = 100.0) -> list[dict]:
             "v": 8000.0,
         }
         px = c
+    if with_rejection:
+        # Bar terakhir memperlihatkan upper rejection wick kuat (>= 40% range)
+        last = candles[-1]
+        o = last["o"]
+        c = o * 1.004
+        candles[-1] = {
+            "t": last["t"],
+            "o": o,
+            "h": o * 1.028,
+            "l": o * 0.999,
+            "c": c,
+            "v": 12000.0,
+        }
     return candles
 
 
@@ -132,11 +150,32 @@ def test_evaluate_stock_live_dip_signal_long_only_and_funding_cap():
     assert sig_s2["side"] == "long"
     assert sig_s2["max_hold_hours"] == 120.0
 
-    # Tidak pernah mengeluarkan SHORT saat saham overbought/rally
-    sig_rally = price_forecast.evaluate_stock_live_dip_signal(
+    # Rally hijau vertikal TANPA rejection wick -> ditolak (anti short-squeeze)
+    sig_rally_no_rej = price_forecast.evaluate_stock_live_dip_signal(
         "NVDA", candles_1h=c1h_rally, candles_1d=c1d_rally, funding_daily=0.0
     )
-    assert sig_rally is None
+    assert sig_rally_no_rej is None
+
+    # Rally overbought DENGAN rejection wick -> keluarkan S1_1H_SHORT_FADE (hold 36h)
+    c1h_rally_rej = _rally_candles(160, base=120.0, with_rejection=True)
+    sig_short = price_forecast.evaluate_stock_live_dip_signal(
+        "NVDA", candles_1h=c1h_rally_rej, candles_1d=None, funding_daily=0.0005
+    )
+    assert sig_short is not None
+    assert sig_short["setup"] == "S1_1H_SHORT_FADE"
+    assert sig_short["side"] == "short"
+    assert sig_short["max_hold_hours"] == 36.0
+    assert sig_short["expected_net_edge_pct"] > 0.0
+
+    # SHORT ditolak jika allow_short=False
+    assert price_forecast.evaluate_stock_live_dip_signal(
+        "NVDA", candles_1h=c1h_rally_rej, candles_1d=None, funding_daily=0.0005, allow_short=False
+    ) is None
+
+    # SHORT ditolak jika adverse funding untuk SHORT melebihi 0.15%/hari (funding_daily < -0.0015)
+    assert price_forecast.evaluate_stock_live_dip_signal(
+        "NVDA", candles_1h=c1h_rally_rej, candles_1d=None, funding_daily=-0.0020
+    ) is None
 
     # Ditolak jika adverse funding untuk LONG melebihi 0.15%/hari (funding_daily > +0.0015)
     sig_adv = price_forecast.evaluate_stock_live_dip_signal(
@@ -192,17 +231,20 @@ def test_decide_go_nogo_stock_engine2_strict_guards():
         max_leverage=2,
         side="short",
         signal_source="price_forecast",
-        forecast_setup="S1_1H_LONG_DIP",
+        forecast_setup="S1_1H_SHORT_FADE",
     )
-    # 1. SHORT pada Saham AS Engine 2 -> SKIP
-    assert walt_bot.decide_go_nogo(opp_short, _stock_research())[0] == "SKIP"
+    # 1. SHORT pada Saham AS Engine 2B: GO saat neutral/bearish, SKIP saat bullish (short squeeze)
+    assert walt_bot.decide_go_nogo(opp_short, _stock_research(sentiment="neutral"))[0] == "GO"
+    assert walt_bot.decide_go_nogo(opp_short, _stock_research(sentiment="bearish"))[0] == "GO"
+    assert walt_bot.decide_go_nogo(opp_short, _stock_research(sentiment="bullish"))[0] == "SKIP"
     # 2. Riset None (E3) -> SKIP
     assert walt_bot.decide_go_nogo(opp_long, None)[0] == "SKIP"
-    # 3. Earnings H-7 -> SKIP
+    # 3. Earnings H-7 -> SKIP (baik LONG maupun SHORT)
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(days_to_earnings=5))[0] == "SKIP"
+    assert walt_bot.decide_go_nogo(opp_short, _stock_research(days_to_earnings=5))[0] == "SKIP"
     # 4. NO_DATA -> SKIP
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(consensus="NO_DATA", sentiment="unknown"))[0] == "SKIP"
-    # 5. Bearish (falling knife) -> SKIP
+    # 5. Bearish (falling knife) -> SKIP untuk LONG
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(sentiment="bearish"))[0] == "SKIP"
     # 6. P5 tinggi -> SKIP
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(p5=0.80))[0] == "SKIP"
@@ -212,8 +254,8 @@ def test_decide_go_nogo_stock_engine2_strict_guards():
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(sentiment="neutral"))[0] == "GO"
     assert walt_bot.decide_go_nogo(opp_long, _stock_research(sentiment="bullish"))[0] == "GO"
 
-    # Komoditas ditolak pada Engine 2
-    opp_comm = Opportunity(
+    # Komoditas kini AKTIF pada Engine 2 (LONG & SHORT) dengan filter AI 2-arah
+    opp_comm_long = Opportunity(
         contract_id=99,
         base_asset="XAU",
         funding_daily=0.0,
@@ -221,8 +263,22 @@ def test_decide_go_nogo_stock_engine2_strict_guards():
         max_leverage=2,
         side="long",
         signal_source="price_forecast",
+        forecast_setup="C1_1H_LONG_DIP",
     )
-    assert walt_bot.decide_go_nogo(opp_comm, _stock_research(asset="XAU"))[0] == "SKIP"
+    opp_comm_short = Opportunity(
+        contract_id=100,
+        base_asset="WTI",
+        funding_daily=0.0,
+        volume_24h=25_000_000.0,
+        max_leverage=2,
+        side="short",
+        signal_source="price_forecast",
+        forecast_setup="C1_1H_SHORT_FADE",
+    )
+    assert walt_bot.decide_go_nogo(opp_comm_long, _stock_research(asset="XAU", sentiment="neutral"))[0] == "GO"
+    assert walt_bot.decide_go_nogo(opp_comm_long, _stock_research(asset="XAU", sentiment="bearish"))[0] == "SKIP"
+    assert walt_bot.decide_go_nogo(opp_comm_short, _stock_research(asset="WTI", sentiment="bearish"))[0] == "GO"
+    assert walt_bot.decide_go_nogo(opp_comm_short, _stock_research(asset="WTI", sentiment="bullish"))[0] == "SKIP"
 
 
 # ---------------------------------------------------------------------------
@@ -419,3 +475,150 @@ def test_stock_engine2_off_hours_overnight_hold_weekend_close_and_timestop():
     r_ts = evaluate_and_apply_position_risk(c_ts, pos_ts, current_funding_daily=0.0, now_utc=mon_open_later)
     assert r_ts is not None and r_ts["action"] == "CLOSE"
     assert "Time-Stop" in r_ts["detail"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Engine 2B Kill-Switch SHORT, Semua Komoditas Aktif Walt & Ranking Lintas Engine
+# ---------------------------------------------------------------------------
+
+
+def test_stock_short_killswitch_and_gravity_guard(monkeypatch):
+    opp_short = Opportunity(
+        contract_id=10,
+        base_asset="NVDA",
+        funding_daily=0.0004,
+        volume_24h=40_000_000.0,
+        max_leverage=2,
+        side="short",
+        signal_source="price_forecast",
+        forecast_setup="S1_1H_SHORT_FADE",
+    )
+    monkeypatch.setenv("ALLOW_STOCK_ENGINE2_SHORT", "false")
+    assert walt_bot.decide_go_nogo(opp_short, _stock_research(sentiment="neutral"))[0] == "SKIP"
+
+    # Guard Market Gravity: bila bull_pressure >= 65, SHORT ditolak meskipun overbought + rejection
+    c1h_rej = _rally_candles(160, base=120.0, with_rejection=True)
+    monkeypatch.setattr(price_forecast, "_gravity_bull_pressure", lambda *a, **kw: 72.0)
+    assert price_forecast.evaluate_stock_live_dip_signal(
+        "NVDA", candles_1h=c1h_rej, candles_1d=None, funding_daily=0.0
+    ) is None
+
+
+def test_scan_all_active_walt_commodities_long_short_slippage_and_proxy_guard():
+    c1h_dip = _dip_candles(160, base=80.0)
+    c1h_rally_rej = _rally_candles(160, base=2500.0, with_rejection=True)
+
+    contracts = [
+        # Komoditas inti & komoditas baru Walt (termasuk via metadata category='commodity')
+        {"contract_id": 201, "base_asset": "XAU", "volume_24h_usd": "50000000", "funding_rate_hourly": "0.00002", "price_slippage": "0.0004", "mark_price": "2600.0"},
+        {"contract_id": 202, "base_asset": "WTI", "volume_24h_usd": "30000000", "funding_rate_hourly": "-0.00002", "price_slippage": "0.0004", "mark_price": "78.0"},
+        {"contract_id": 203, "base_asset": "TIN", "category": "commodity", "volume_24h_usd": "5000000", "funding_rate_hourly": "-0.00001", "price_slippage": "0.0004", "mark_price": "78.0"},
+        # Slippage ekstrem 0.80% -> net edge negatif (tidak lagi di-cap 0.20%) -> ditolak
+        {"contract_id": 204, "base_asset": "NATGAS", "volume_24h_usd": "10000000", "funding_rate_hourly": "-0.00001", "price_slippage": "0.0080", "mark_price": "78.0"},
+        # Proxy harga melenceng jauh (mark_price=500 vs candle ~78) -> ditolak oleh _is_candle_proxy_aligned
+        {"contract_id": 205, "base_asset": "COPPER", "volume_24h_usd": "15000000", "funding_rate_hourly": "-0.00001", "price_slippage": "0.0004", "mark_price": "500.0"},
+        # Bukan komoditas (crypto & saham) -> diabaikan oleh scanner komoditas
+        {"contract_id": 206, "base_asset": "BTC", "volume_24h_usd": "90000000", "funding_rate_hourly": "0.0", "price_slippage": "0.0004"},
+        {"contract_id": 207, "base_asset": "NVDA", "volume_24h_usd": "90000000", "funding_rate_hourly": "0.0", "price_slippage": "0.0004"},
+    ]
+
+    def _fetcher(asset: str, interval: str, limit: int):
+        if interval != "1h":
+            return []
+        if asset == "XAU":
+            return c1h_rally_rej
+        return c1h_dip
+
+    sigs = price_forecast.scan_commodity_price_opportunities(
+        contracts,
+        allowed_assets=None,
+        min_vol_24h=1_000_000.0,
+        max_signals=5,
+        fetcher=_fetcher,
+    )
+    by_asset = {s["asset"]: s for s in sigs}
+    assert set(by_asset.keys()) == {"XAU", "WTI", "TIN"}
+    assert by_asset["XAU"]["side"] == "short" and by_asset["XAU"]["setup"] == "C1_1H_SHORT_FADE"
+    assert by_asset["XAU"]["max_hold_hours"] == 36.0
+    assert by_asset["WTI"]["side"] == "long" and by_asset["WTI"]["setup"] == "C1_1H_LONG_DIP"
+    assert by_asset["TIN"]["side"] == "long" and by_asset["TIN"]["setup"] == "C1_1H_LONG_DIP"
+    assert "NATGAS" not in by_asset
+    assert "COPPER" not in by_asset
+
+
+def test_market_execute_scans_all_commodities_outside_us_stock_hours(monkeypatch):
+    import sheet_logger
+
+    monkeypatch.setattr(walt_bot, "has_enough_job_time", lambda *a, **kw: True)
+    monkeypatch.setattr(walt_bot, "check_daily_circuit_breaker", lambda *a, **kw: (False, "OK"))
+    monkeypatch.setattr(walt_bot, "check_cold_state_entry_gate", lambda *a, **kw: (True, "OK"))
+    monkeypatch.setattr(walt_bot, "_is_asset_in_cooldown", lambda *a, **kw: (False, 0.0))
+    monkeypatch.setattr(walt_bot, "check_entry_frequency_limits", lambda *a, **kw: (True, "OK"))
+    monkeypatch.setattr(walt_bot, "record_entry_execution", lambda *a, **kw: None)
+    monkeypatch.setattr(walt_bot, "send_telegram", lambda *a, **kw: True)
+    monkeypatch.setattr(sheet_logger, "fetch_latest_research_from_sheet", lambda **kw: {"WTI": _stock_research("WTI", sentiment="bearish")})
+    monkeypatch.setattr(sheet_logger, "log_execution", lambda *a, **kw: {"executions_count": 1})
+
+    monkeypatch.setattr(
+        price_forecast,
+        "scan_commodity_price_opportunities",
+        lambda contracts, **kw: [
+            {
+                "contract_id": 202,
+                "asset": "WTI",
+                "side": "short",
+                "setup": "C1_1H_SHORT_FADE",
+                "sl_pct": 0.025,
+                "tp_pct": 0.0325,
+                "max_hold_hours": 36.0,
+                "expected_net_edge_pct": 0.0042,
+                "funding_daily": 0.0005,
+                "volume_24h": 30_000_000.0,
+                "max_leverage": 2,
+                "min_size_base": 0.01,
+                "price_slippage": 0.0004,
+                "reason": "C1 1h Commodity Fade SHORT",
+            }
+        ],
+    )
+
+    client = _make_mock_client()
+    client.balance.return_value = {"accounts": [{"balance_available": "25.0", "currency": "USDC"}]}
+    client.list_positions.return_value = {"positions": []}
+    client.latest_rate.return_value = {"rate": "75.0"}
+    client.list_contracts.return_value = {
+        "contracts": [
+            {
+                "contract_id": 202,
+                "base_asset": "WTI",
+                "volume_24h_usd": "30000000",
+                "funding_rate_hourly": "0.00002",
+                "max_leverage": 2,
+                "min_size_base": "0.01",
+                "price_slippage": "0.0004",
+            }
+        ]
+    }
+
+    # Selasa 02:00 UTC (bursa Saham AS TUTUP, pasar Komoditas BUKA 24h) -> WTI tetap dieksekusi!
+    tue_asia_dt = datetime(2026, 11, 24, 2, 0, tzinfo=timezone.utc)
+    monkeypatch.setenv("COMMODITY_FORECAST_ENGINE", "on")
+    res = walt_bot.market_execute(client, dry_run=False, universe=None, now_utc=tue_asia_dt)
+    execs = [e for e in res["executions"] if e["asset"] == "WTI" and e["verdict"] == "EXECUTED"]
+    assert len(execs) == 1
+    assert execs[0]["side"] == "short"
+
+
+def test_rank_combined_opportunities_prioritizes_higher_net_edge_and_safety():
+    e1_thin = Opportunity(
+        contract_id=1, base_asset="MON", funding_daily=0.0052, volume_24h=5_000_000.0,
+        max_leverage=2, side="short", signal_source="funding", price_slippage=0.0010,
+    )  # net edge = 0.0052 - 0.0028 = 0.0024 * 0.85 (volatile) = 0.00204
+    e2_strong = Opportunity(
+        contract_id=2, base_asset="XAU", funding_daily=0.0, volume_24h=50_000_000.0,
+        max_leverage=2, side="short", signal_source="price_forecast",
+        expected_net_edge_pct=0.0040,
+    )  # net edge = 0.0040 * 1.15 (safe haven) = 0.0046
+    ranked = walt_bot._rank_combined_opportunities([e1_thin, e2_strong])
+    assert [o.base_asset for o in ranked] == ["XAU", "MON"]
+
