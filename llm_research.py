@@ -163,7 +163,12 @@ for _m in (MODEL_AGG_CLASSAI, MODEL_AGG_CLASSAI_FALLBACK, MODEL_V4):
 SINGLE_ANALYST_DASHSCOPE_FALLBACK: list[str] = ["glm-5.2-fast-preview", "qwen-plus", "qwen-flash"]
 
 _NO_EARNINGS_TICKERS = {
-    "SPY", "QQQ", "IWM", "DIA", "XAU", "XAG", "CL", "HG", "NG", "PAXG",
+    "SPY", "QQQ", "IWM", "DIA",
+    "XAU", "GOLD", "PAXG", "XAUT", "XAG", "SILVER",
+    "BRENTOIL", "BRENT", "BZ", "WTI", "USOIL", "OIL", "CRUDE", "CRUDEOIL", "CL",
+    "COPPER", "XCU", "HG", "NATGAS", "NG",
+    "PLATINUM", "XPT", "PL", "PALLADIUM", "XPD", "PA", "ALUMINUM", "URANIUM",
+    "WHEAT", "CORN", "SOYBEAN", "COFFEE", "COCOA", "SUGAR", "COTTON",
     "BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "AVAX", "AAVE",
     "SUI", "NEAR", "HYPE", "VVV", "DOGE", "ADA", "LIT",
     "XMR", "ZEC", "MON", "ZRO", "ENA", "GRAM", "ARB", "OP", "LTC", "UNI", "DOT", "ATOM",
@@ -609,10 +614,52 @@ _CRYPTO_NEWS_TICKERS: frozenset[str] = frozenset({
 })
 
 
+_COMMODITY_NEWS_QUERIES: dict[str, list[str]] = {
+    "XAU": ["GC=F", "gold price", "XAU"],
+    "GOLD": ["GC=F", "gold price"],
+    "PAXG": ["GC=F", "gold price", "PAXG"],
+    "XAUT": ["GC=F", "gold price", "XAUT"],
+    "XAG": ["SI=F", "silver price", "XAG"],
+    "SILVER": ["SI=F", "silver price"],
+    "BRENTOIL": ["BZ=F", "brent crude oil", "oil price"],
+    "BRENT": ["BZ=F", "brent crude oil"],
+    "BZ": ["BZ=F", "brent crude oil"],
+    "WTI": ["CL=F", "WTI crude oil", "oil price"],
+    "USOIL": ["CL=F", "WTI crude oil", "oil price"],
+    "OIL": ["CL=F", "crude oil price"],
+    "CRUDE": ["CL=F", "crude oil price"],
+    "CRUDEOIL": ["CL=F", "crude oil price"],
+    "CL": ["CL=F", "crude oil price"],
+    "COPPER": ["HG=F", "copper price"],
+    "XCU": ["HG=F", "copper price"],
+    "HG": ["HG=F", "copper price"],
+    "NATGAS": ["NG=F", "natural gas price"],
+    "NG": ["NG=F", "natural gas price"],
+    "PLATINUM": ["PL=F", "platinum price"],
+    "XPT": ["PL=F", "platinum price"],
+    "PALLADIUM": ["PA=F", "palladium price"],
+    "XPD": ["PA=F", "palladium price"],
+    "ALUMINUM": ["ALI=F", "aluminum price"],
+    "URANIUM": ["URA", "uranium price"],
+    "WHEAT": ["ZW=F", "wheat price"],
+    "CORN": ["ZC=F", "corn price"],
+    "SOYBEAN": ["ZS=F", "soybean price"],
+    "COFFEE": ["KC=F", "coffee price"],
+    "COCOA": ["CC=F", "cocoa price"],
+    "SUGAR": ["SB=F", "sugar price"],
+    "COTTON": ["CT=F", "cotton price"],
+}
+
+
 def fetch_headlines(ticker: str, limit: int = 10) -> list[str]:
-    """Ambil headlines berita 7 hari terakhir dari Yahoo Finance (fallback `<TICKER>-USD` untuk crypto)."""
+    """Ambil headlines berita 7 hari terakhir dari Yahoo Finance (fallback `<TICKER>-USD` untuk crypto & futures untuk komoditas)."""
     sym = str(ticker or "").strip().upper()
-    queries = [f"{sym}-USD", f"{sym} crypto", sym] if sym in _CRYPTO_NEWS_TICKERS else [ticker]
+    if sym in _CRYPTO_NEWS_TICKERS:
+        queries = [f"{sym}-USD", f"{sym} crypto", sym]
+    elif sym in _COMMODITY_NEWS_QUERIES:
+        queries = _COMMODITY_NEWS_QUERIES[sym]
+    else:
+        queries = [ticker]
     for query in queries:
         try:
             r = httpx.get(

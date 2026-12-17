@@ -33,7 +33,21 @@ CRYPTO_SYMBOLS: frozenset[str] = frozenset({
     "ARB", "OP", "DOGE", "ADA", "DOT", "ATOM", "LTC", "UNI", "APT", "SEI", "HYPE",
     "MON",
 })
-COMMODITY_SYMBOLS: frozenset[str] = frozenset({"XAU", "XAG", "BRENTOIL"})
+COMMODITY_SYMBOLS: frozenset[str] = frozenset({
+    "XAU", "GOLD", "PAXG", "XAUT",
+    "XAG", "SILVER",
+    "BRENTOIL", "BRENT", "BZ",
+    "WTI", "USOIL", "OIL", "CRUDE", "CRUDEOIL", "CL",
+    "COPPER", "XCU", "HG",
+    "NATGAS", "NG",
+    "PLATINUM", "XPT", "PL",
+    "PALLADIUM", "XPD", "PA",
+    "ALUMINUM", "NICKEL", "URANIUM",
+    "WHEAT", "CORN", "SOYBEAN", "COFFEE", "COCOA", "SUGAR", "COTTON",
+})
+_COMMODITY_META_HINTS: tuple[str, ...] = (
+    "commodity", "commodities", "metal", "metals", "precious", "energy", "agriculture",
+)
 NON_CRYPTO_SYMBOLS: frozenset[str] = frozenset({
     # Saham AS, ETF, Indeks, & Pre-IPO
     "NVDA", "NBIS", "CRCL", "MSTR", "AAPL", "GOOGL", "AMD", "PLTR", "COIN", "SNDK",
@@ -42,13 +56,10 @@ NON_CRYPTO_SYMBOLS: frozenset[str] = frozenset({
     "MSFT", "NFLX", "ORCL", "INTC", "MU", "ARM", "SMCI", "OPENAI", "STRIPE", "XAI",
     "DATABRICKS", "ANDURIL", "USDJPY", "DRV", "DRAM", "SAMSUNGUSD", "PRL", "CBRS",
     "UBER", "HOOD", "GME", "AMC", "RIVN", "DIS",
-    # Komoditas & Logam
-    "XAU", "XAG", "BRENTOIL", "WTI", "USOIL", "GOLD", "SILVER", "OIL", "COPPER",
-    "NATGAS", "PAXG", "XAUT",
     # Forex & Stablecoin
     "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "TRY", "BRL",
     "USDT", "USDC", "DAI", "BUSD", "TUSD", "FDUSD", "USDE", "USDD", "PYUSD",
-})
+}) | COMMODITY_SYMBOLS
 _NON_CRYPTO_META_HINTS: tuple[str, ...] = (
     "stock", "equity", "equities", "commodity", "commodities", "forex", "fx",
     "index", "indices", "etf", "pre_ipo", "rwa", "metal", "energy", "fiat",
@@ -58,6 +69,8 @@ FORECAST_MAX_SCAN_ASSETS = 50
 FORECAST_MAX_SIGNALS = 5
 STOCK_FORECAST_MAX_ADVERSE_FUNDING_DAILY = 0.0015  # 0.15%/hari batas adverse funding masuk Saham AS
 STOCK_FORECAST_MAX_SIGNALS = 3
+COMMODITY_FORECAST_MAX_ADVERSE_FUNDING_DAILY = 0.0020  # 0.20%/hari batas adverse funding masuk Komoditas
+COMMODITY_FORECAST_MAX_SIGNALS = 3
 _ATR_CACHE: dict[str, tuple[float, Optional[float]]] = {}
 
 # --- gerbang tekanan Market Gravity (MG) untuk Engine 2 ---------------------------------
@@ -994,6 +1007,94 @@ def _execute_forecast_scan(
     return found
 
 
+def is_commodity_contract(contract: Mapping[str, Any]) -> bool:
+    """True bila kontrak Walt teridentifikasi sebagai komoditas (dari simbol maupun metadata)."""
+    asset = str(contract.get("base_asset") or "").strip().upper()
+    if not asset:
+        return False
+    if asset in COMMODITY_SYMBOLS:
+        return True
+    for field in ("category", "asset_class", "market_type", "type", "sector", "group"):
+        val = str(contract.get(field) or "").strip().lower()
+        if val and any(hint in val for hint in _COMMODITY_META_HINTS):
+            return True
+    return False
+
+
+def _has_short_exhaustion_confirmation(
+    candles: Sequence[Mapping[str, Any]],
+    delta: PriceDelta24h,
+) -> bool:
+    """Konfirmasi pelemahan momentum untuk SHORT fade (mencegah fade melawan candle rally vertikal):
+    lolos bila di 2 bar terakhir ada upper rejection wick (>= 30% range), atau bar terakhir tutup merah,
+    atau harga gagal mencetak high baru & mulai turun di bawah 92% rentang 24 jam.
+    """
+    if not candles or len(candles) < 2:
+        return False
+    last = candles[-1]
+    prev = candles[-2]
+    try:
+        o1, h1, l1, c1 = float(last["o"]), float(last["h"]), float(last["l"]), float(last["c"])
+        o0, h0, l0, c0 = float(prev["o"]), float(prev["h"]), float(prev["l"]), float(prev["c"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    # 1. Bar terakhir tutup merah (tekanan jual mulai menang)
+    if c1 < o1:
+        return True
+    # 2. Upper rejection wick signifikan (>= 30% dari total range candle) pada salah satu dari 2 bar terakhir
+    for o, h, l, c in ((o1, h1, l1, c1), (o0, h0, l0, c0)):
+        span = h - l
+        if span > 0:
+            upper_wick = h - max(o, c)
+            if (upper_wick / span) >= 0.30:
+                return True
+    # 3. Gagal lanjut di atas high bar sebelumnya dan meluncur dari puncak 24h
+    if c1 < h0 and delta.range_pos_24h <= 0.92:
+        return True
+    return False
+
+
+def _is_candle_proxy_aligned(
+    candles: Sequence[Mapping[str, Any]],
+    contract: Mapping[str, Any],
+    max_rel_diff: float = 0.35,
+) -> bool:
+    """Validasi dasar kesesuaian harga candle eksternal vs harga kontrak Walt (bila tersedia).
+    Mencegah sinyal dari proxy ETF/ticker Yahoo yang satuan harganya melenceng jauh dari kontrak Walt.
+    """
+    if not candles:
+        return False
+    try:
+        candle_close = float(candles[-1]["c"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not math.isfinite(candle_close) or candle_close <= 0:
+        return False
+
+    for key in ("mark_price", "index_price", "last_price", "price"):
+        raw = contract.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            ref_px = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(ref_px) and ref_px > 0:
+            rel_diff = abs(candle_close - ref_px) / ref_px
+            if rel_diff > max_rel_diff:
+                log.warning(
+                    "Skip proxy candle %s: harga candle %.4f melenceng %.1f%% dari kontrak Walt %.4f",
+                    contract.get("base_asset"),
+                    candle_close,
+                    rel_diff * 100.0,
+                    ref_px,
+                )
+                return False
+            break
+    return True
+
+
 def evaluate_stock_live_dip_signal(
     asset: str,
     candles_1h: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1001,76 +1102,118 @@ def evaluate_stock_live_dip_signal(
     *,
     funding_daily: float = 0.0,
     round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
+    allow_short: bool = True,
+    asset_class: Literal["stock", "commodity"] = "stock",
 ) -> Optional[dict[str, Any]]:
-    """Evaluasi sinyal Engine 2 teruji OOS khusus Saham AS (**LONG-ONLY Dip-Buy**):
-    1) `S1_1H_LONG_DIP`: 1h (`z <= -1.8` & `RSI <= 32`, hold maks `48h`, 4/4 fold positif).
-    2) `S2_1D_LONG_DIP`: 1d (`z <= -1.8` & `RSI <= 32`, hold maks `120h`).
-    Tidak pernah mengeluarkan `short` karena uji OOS membuktikan SHORT fade saham AS negatif.
+    """Evaluasi sinyal Engine 2 untuk Saham AS & Komoditas (2 arah: LONG dip-buy & SHORT fade):
+    - LONG: `z <= -1.8` & `RSI <= 32` (`hold=48h` 1h / `120h` 1d).
+    - SHORT (dipertajam anti-squeeze): `z >= +2.0` & `RSI >= 70`, wajib konfirmasi exhaustion/rejection,
+      tolak bila Market Gravity terlalu bullish (`bull_pressure >= 65`), dan time-stop lebih ketat (`36h` / `96h`).
     """
     sym = str(asset or "").strip().upper()
+    is_comm = asset_class == "commodity"
+    prefix = "C" if is_comm else "S"
+    label = "Commodity" if is_comm else "Stock"
+    max_adv_funding = (
+        COMMODITY_FORECAST_MAX_ADVERSE_FUNDING_DAILY
+        if is_comm
+        else STOCK_FORECAST_MAX_ADVERSE_FUNDING_DAILY
+    )
     candidate: Optional[dict[str, Any]] = None
 
-    # Prioritas 1: S1_1H_LONG_DIP (OOS 1h 456 bar: 29 trade, 58.6% win, +0.677% gross, PF 1.57, 4/4 fold+)
+    # Prioritas 1: 1h oversold LONG dip atau overbought SHORT fade (dengan konfirmasi rejection)
     if candles_1h and len(candles_1h) >= 80:
-        d1 = compute_price_delta_24h(sym, candles_1h, interval="1h", asset_class="stock")
-        if d1 is not None and d1.z_move_24h <= -1.8 and d1.rsi_14 <= 32.0:
+        d1 = compute_price_delta_24h(sym, candles_1h, interval="1h", asset_class=asset_class)
+        if d1 is not None:
+            side1: Optional[Literal["long", "short"]] = None
             bull1 = _gravity_bull_pressure(candles_1h)
-            _al1s, _note1s = _mg_pressure_gate_ok("long", bull1)
-            if not _al1s:
-                log.info(f"  🧲 {sym}: {_note1s} — S1_1H_LONG_DIP diteruskan ke AI (tanpa boost)")
-            sl_pct = round(_clamp(1.0 * d1.atr_24h_pct, 0.015, FORECAST_SL_CAP_PCT), 4)
-            tp_pct = round(max(0.020, 1.3 * sl_pct), 4)
-            candidate = {
-                "asset": sym,
-                "side": "long",
-                "setup": "S1_1H_LONG_DIP",
-                "sl_pct": sl_pct,
-                "tp_pct": tp_pct,
-                "max_hold_hours": 48.0,
-                "expected_gross_pct": 0.0068,
-                "z_move_24h": round(d1.z_move_24h, 3),
-                "rsi_14": round(d1.rsi_14, 2),
-                "bull_pressure": None if bull1 is None else round(bull1, 1),
-                "reason": (
-                    f"S1 1h Stock Dip LONG (z={d1.z_move_24h:+.2f}, RSI={d1.rsi_14:.1f}, "
-                    f"SL={sl_pct*100:.2f}%, TP={tp_pct*100:.2f}%, hold=48h)"
-                ),
-            }
+            if d1.z_move_24h <= -1.8 and d1.rsi_14 <= 32.0:
+                side1 = "long"
+            elif (
+                allow_short
+                and d1.z_move_24h >= 2.0
+                and d1.rsi_14 >= 70.0
+                and _has_short_exhaustion_confirmation(candles_1h, d1)
+                and (bull1 is None or bull1 < 65.0)
+            ):
+                side1 = "short"
+            if side1 is not None:
+                setup1 = f"{prefix}1_1H_{'LONG_DIP' if side1 == 'long' else 'SHORT_FADE'}"
+                _al1s, _note1s = _mg_pressure_gate_ok(side1, bull1)
+                if not _al1s:
+                    log.info(f"  🧲 {sym}: {_note1s} — {setup1} diteruskan ke AI (tanpa boost)")
+                sl_pct = round(_clamp(1.0 * d1.atr_24h_pct, 0.015, FORECAST_SL_CAP_PCT), 4)
+                tp_pct = round(max(0.020, 1.3 * sl_pct), 4)
+                hold1 = 48.0 if side1 == "long" else 36.0
+                candidate = {
+                    "asset": sym,
+                    "side": side1,
+                    "setup": setup1,
+                    "sl_pct": sl_pct,
+                    "tp_pct": tp_pct,
+                    "max_hold_hours": hold1,
+                    "expected_gross_pct": 0.0068,
+                    "z_move_24h": round(d1.z_move_24h, 3),
+                    "rsi_14": round(d1.rsi_14, 2),
+                    "bull_pressure": None if bull1 is None else round(bull1, 1),
+                    "reason": (
+                        f"{prefix}1 1h {label} {'Dip LONG' if side1 == 'long' else 'Fade SHORT'} "
+                        f"(z={d1.z_move_24h:+.2f}, RSI={d1.rsi_14:.1f}, "
+                        f"SL={sl_pct*100:.2f}%, TP={tp_pct*100:.2f}%, hold={hold1:.0f}h)"
+                    ),
+                }
 
-    # Prioritas 2: S2_1D_LONG_DIP (OOS 1d 501 bar: 24 trade, 50.0% win, +0.817% gross, PF 1.55)
+    # Prioritas 2: 1d oversold LONG dip atau overbought SHORT fade (dengan konfirmasi rejection)
     if candidate is None and candles_1d and len(candles_1d) >= 80:
-        d_day = compute_price_delta_24h(sym, candles_1d, interval="1d", asset_class="stock")
-        if d_day is not None and d_day.z_move_24h <= -1.8 and d_day.rsi_14 <= 32.0:
+        d_day = compute_price_delta_24h(sym, candles_1d, interval="1d", asset_class=asset_class)
+        if d_day is not None:
+            side2: Optional[Literal["long", "short"]] = None
             bulld = _gravity_bull_pressure(candles_1d)
-            _al2s, _note2s = _mg_pressure_gate_ok("long", bulld)
-            if not _al2s:
-                log.info(f"  🧲 {sym}: {_note2s} — S2_1D_LONG_DIP diteruskan ke AI (tanpa boost)")
-            sl_pct = round(_clamp(1.0 * d_day.atr_24h_pct, 0.015, FORECAST_SL_CAP_PCT), 4)
-            tp_pct = round(max(0.020, 1.3 * sl_pct), 4)
-            candidate = {
-                "asset": sym,
-                "side": "long",
-                "setup": "S2_1D_LONG_DIP",
-                "sl_pct": sl_pct,
-                "tp_pct": tp_pct,
-                "max_hold_hours": 120.0,
-                "expected_gross_pct": 0.0082,
-                "z_move_24h": round(d_day.z_move_24h, 3),
-                "rsi_14": round(d_day.rsi_14, 2),
-                "bull_pressure": None if bulld is None else round(bulld, 1),
-                "reason": (
-                    f"S2 1d Stock Dip LONG (z={d_day.z_move_24h:+.2f}, RSI={d_day.rsi_14:.1f}, "
-                    f"SL={sl_pct*100:.2f}%, TP={tp_pct*100:.2f}%, hold=120h)"
-                ),
-            }
+            if d_day.z_move_24h <= -1.8 and d_day.rsi_14 <= 32.0:
+                side2 = "long"
+            elif (
+                allow_short
+                and d_day.z_move_24h >= 2.0
+                and d_day.rsi_14 >= 70.0
+                and _has_short_exhaustion_confirmation(candles_1d, d_day)
+                and (bulld is None or bulld < 65.0)
+            ):
+                side2 = "short"
+            if side2 is not None:
+                setup2 = f"{prefix}2_1D_{'LONG_DIP' if side2 == 'long' else 'SHORT_FADE'}"
+                _al2s, _note2s = _mg_pressure_gate_ok(side2, bulld)
+                if not _al2s:
+                    log.info(f"  🧲 {sym}: {_note2s} — {setup2} diteruskan ke AI (tanpa boost)")
+                sl_pct = round(_clamp(1.0 * d_day.atr_24h_pct, 0.015, FORECAST_SL_CAP_PCT), 4)
+                tp_pct = round(max(0.020, 1.3 * sl_pct), 4)
+                hold2 = 120.0 if side2 == "long" else 96.0
+                candidate = {
+                    "asset": sym,
+                    "side": side2,
+                    "setup": setup2,
+                    "sl_pct": sl_pct,
+                    "tp_pct": tp_pct,
+                    "max_hold_hours": hold2,
+                    "expected_gross_pct": 0.0082,
+                    "z_move_24h": round(d_day.z_move_24h, 3),
+                    "rsi_14": round(d_day.rsi_14, 2),
+                    "bull_pressure": None if bulld is None else round(bulld, 1),
+                    "reason": (
+                        f"{prefix}2 1d {label} {'Dip LONG' if side2 == 'long' else 'Fade SHORT'} "
+                        f"(z={d_day.z_move_24h:+.2f}, RSI={d_day.rsi_14:.1f}, "
+                        f"SL={sl_pct*100:.2f}%, TP={tp_pct*100:.2f}%, hold={hold2:.0f}h)"
+                    ),
+                }
 
     if candidate is None:
         return None
 
-    # Posisi selalu LONG: biaya inap (adverse funding) muncul jika funding_daily > 0
-    favorable_funding = -float(funding_daily or 0.0)
+    # Evaluasi biaya inap (adverse funding) 2-arah:
+    # LONG rugi bila funding > 0; SHORT rugi bila funding < 0.
+    side = candidate["side"]
+    favorable_funding = (-float(funding_daily or 0.0)) if side == "long" else float(funding_daily or 0.0)
     adverse_funding = max(0.0, -favorable_funding)
-    if adverse_funding > STOCK_FORECAST_MAX_ADVERSE_FUNDING_DAILY:
+    if adverse_funding > max_adv_funding:
         return None
 
     expected_net = round(candidate["expected_gross_pct"] - float(round_trip_cost_pct) - adverse_funding, 6)
@@ -1082,6 +1225,27 @@ def evaluate_stock_live_dip_signal(
     return candidate
 
 
+def evaluate_commodity_live_signal(
+    asset: str,
+    candles_1h: Optional[Sequence[Mapping[str, Any]]] = None,
+    candles_1d: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    funding_daily: float = 0.0,
+    round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
+    allow_short: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Evaluasi sinyal Engine 2 (LONG & SHORT) untuk seluruh komoditas aktif Walt."""
+    return evaluate_stock_live_dip_signal(
+        asset,
+        candles_1h=candles_1h,
+        candles_1d=candles_1d,
+        funding_daily=funding_daily,
+        round_trip_cost_pct=round_trip_cost_pct,
+        allow_short=allow_short,
+        asset_class="commodity",
+    )
+
+
 def scan_stock_price_opportunities(
     contracts: Sequence[Mapping[str, Any]],
     *,
@@ -1091,8 +1255,9 @@ def scan_stock_price_opportunities(
     max_signals: int = STOCK_FORECAST_MAX_SIGNALS,
     max_scan_seconds: float = 35.0,
     fetcher: Optional[Any] = None,
+    allow_short: bool = True,
 ) -> list[dict[str, Any]]:
-    """Pindai kontrak Saham AS (`ALLOWED_STOCKS`) yang tidak lolos Engine 1 memakai LONG-ONLY Dip-Buy."""
+    """Pindai kontrak Saham AS (`ALLOWED_STOCKS`) yang tidak lolos Engine 1 memakai Engine 2B (LONG & SHORT)."""
     from market_chart import _fetch_yahoo_candles
 
     target = {str(a).strip().upper() for a in allowed_assets}
@@ -1129,7 +1294,7 @@ def scan_stock_price_opportunities(
 
     def _eval_stock(item: tuple[float, str, float, float, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
         vol, asset, fr_daily, slip, c = item
-        rt_cost = max(DEFAULT_ROUND_TRIP_COST_PCT, 0.0018 + min(max(0.0, slip), 0.0020))
+        rt_cost = max(DEFAULT_ROUND_TRIP_COST_PCT, 0.0018 + max(0.0, slip))
         try:
             candles_1h = (
                 fetcher(asset, "1h", 400) if fetcher is not None else _fetch_yahoo_candles(asset, "1h", 400)
@@ -1147,12 +1312,19 @@ def scan_stock_price_opportunities(
         except Exception:
             candles_1d = []
 
+        if candles_1h and not _is_candle_proxy_aligned(candles_1h, c):
+            candles_1h = []
+        if candles_1d and not _is_candle_proxy_aligned(candles_1d, c):
+            candles_1d = []
+
         sig = evaluate_stock_live_dip_signal(
             asset,
             candles_1h,
             candles_1d,
             funding_daily=fr_daily,
             round_trip_cost_pct=rt_cost,
+            allow_short=allow_short,
+            asset_class="stock",
         )
         if sig is None:
             return None
@@ -1161,6 +1333,102 @@ def scan_stock_price_opportunities(
     return _execute_forecast_scan(
         ordered,
         _eval_stock,
+        use_pool=(fetcher is None),
+        max_scan_seconds=max_scan_seconds,
+        max_signals=max_signals,
+    )
+
+
+def scan_commodity_price_opportunities(
+    contracts: Sequence[Mapping[str, Any]],
+    *,
+    allowed_assets: Optional[set[str] | frozenset[str]] = None,
+    exclude_assets: Optional[set[str]] = None,
+    min_vol_24h: float = 1_000_000.0,
+    max_signals: int = COMMODITY_FORECAST_MAX_SIGNALS,
+    max_scan_seconds: float = 35.0,
+    fetcher: Optional[Any] = None,
+    allow_short: bool = True,
+) -> list[dict[str, Any]]:
+    """Pindai SEMUA kontrak komoditas aktif Walt (`allowed_assets=None` -> deteksi otomatis semua komoditas)."""
+    from market_chart import _fetch_yahoo_candles
+
+    target = {str(a).strip().upper() for a in allowed_assets} if allowed_assets is not None else None
+    excluded = {str(a).strip().upper() for a in (exclude_assets or set())}
+    candidates_by_asset: dict[str, tuple[float, float, float, Mapping[str, Any]]] = {}
+
+    for c in contracts:
+        asset = str(c.get("base_asset") or "").strip().upper()
+        if not asset or asset in excluded:
+            continue
+        if not is_commodity_contract(c):
+            continue
+        if target is not None and asset not in target:
+            continue
+        try:
+            vol = float(c.get("volume_24h_usd") or 0.0)
+        except (TypeError, ValueError):
+            vol = 0.0
+        if vol < min_vol_24h:
+            continue
+        try:
+            fr_daily = float(c.get("funding_rate_hourly") or 0.0) * 24.0
+        except (TypeError, ValueError):
+            fr_daily = 0.0
+        try:
+            slip = float(c.get("price_slippage") or 0.0)
+        except (TypeError, ValueError):
+            slip = 0.0
+        prev = candidates_by_asset.get(asset)
+        if prev is None or vol > prev[0]:
+            candidates_by_asset[asset] = (vol, fr_daily, slip, c)
+
+    ordered = sorted(
+        ((vol, asset, fr_daily, slip, c) for asset, (vol, fr_daily, slip, c) in candidates_by_asset.items()),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+    def _eval_commodity(item: tuple[float, str, float, float, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+        vol, asset, fr_daily, slip, c = item
+        rt_cost = max(DEFAULT_ROUND_TRIP_COST_PCT, 0.0018 + max(0.0, slip))
+        try:
+            candles_1h = (
+                fetcher(asset, "1h", 400) if fetcher is not None else _fetch_yahoo_candles(asset, "1h", 400)
+            )
+            if isinstance(candles_1h, tuple):
+                candles_1h = candles_1h[0]
+        except Exception:
+            candles_1h = []
+        try:
+            candles_1d = (
+                fetcher(asset, "1d", 300) if fetcher is not None else _fetch_yahoo_candles(asset, "1d", 300)
+            )
+            if isinstance(candles_1d, tuple):
+                candles_1d = candles_1d[0]
+        except Exception:
+            candles_1d = []
+
+        if candles_1h and not _is_candle_proxy_aligned(candles_1h, c):
+            candles_1h = []
+        if candles_1d and not _is_candle_proxy_aligned(candles_1d, c):
+            candles_1d = []
+
+        sig = evaluate_commodity_live_signal(
+            asset,
+            candles_1h,
+            candles_1d,
+            funding_daily=fr_daily,
+            round_trip_cost_pct=rt_cost,
+            allow_short=allow_short,
+        )
+        if sig is None:
+            return None
+        return _attach_contract_metadata(sig, c, fr_daily=fr_daily, vol=vol, slip=slip)
+
+    return _execute_forecast_scan(
+        ordered,
+        _eval_commodity,
         use_pool=(fetcher is None),
         max_scan_seconds=max_scan_seconds,
         max_signals=max_signals,

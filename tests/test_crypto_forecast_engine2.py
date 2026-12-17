@@ -614,19 +614,20 @@ def test_decide_go_nogo_allows_non_whitelist_crypto_only_on_engine2():
     v2, _, _ = walt_bot.decide_go_nogo(opp_e2, res_neutral)
     assert v2 == "GO"
 
+    # Engine 2B Saham AS (LONG & SHORT) dan Engine 2 Komoditas (LONG & SHORT) kini aktif saat riset netral
     opp_stock_e2 = Opportunity(
         contract_id=1, base_asset="NVDA", funding_daily=0.0005, volume_24h=50_000_000.0,
-        max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
+        max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="S1_1H_SHORT_FADE",
     )
     v3, _, _ = walt_bot.decide_go_nogo(opp_stock_e2, res_neutral)
-    assert v3 == "SKIP"
+    assert v3 == "GO"
 
     opp_comm_e2 = Opportunity(
         contract_id=3, base_asset="XAU", funding_daily=0.0005, volume_24h=50_000_000.0,
-        max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
+        max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="C1_1H_SHORT_FADE",
     )
     v4, _, _ = walt_bot.decide_go_nogo(opp_comm_e2, res_neutral)
-    assert v4 == "SKIP"
+    assert v4 == "GO"
 
 
 def test_crypto_execute_and_daily_scan_support_all_vs_tier1_universe(monkeypatch, tmp_path):

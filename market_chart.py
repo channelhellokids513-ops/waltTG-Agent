@@ -15,9 +15,44 @@ import httpx
 
 YAHOO_TICKER_MAP: dict[str, str] = {
     "US100": "NQ=F",
+    # Logam mulia & industri
     "XAU": "GC=F",
+    "GOLD": "GC=F",
+    "PAXG": "GC=F",
+    "XAUT": "GC=F",
     "XAG": "SI=F",
+    "SILVER": "SI=F",
+    "COPPER": "HG=F",
+    "XCU": "HG=F",
+    "HG": "HG=F",
+    "PLATINUM": "PL=F",
+    "XPT": "PL=F",
+    "PL": "PL=F",
+    "PALLADIUM": "PA=F",
+    "XPD": "PA=F",
+    "PA": "PA=F",
+    "ALUMINUM": "ALI=F",
+    "URANIUM": "URA",
+    # Energi
     "BRENTOIL": "BZ=F",
+    "BRENT": "BZ=F",
+    "BZ": "BZ=F",
+    "WTI": "CL=F",
+    "USOIL": "CL=F",
+    "OIL": "CL=F",
+    "CRUDE": "CL=F",
+    "CRUDEOIL": "CL=F",
+    "CL": "CL=F",
+    "NATGAS": "NG=F",
+    "NG": "NG=F",
+    # Pertanian / soft commodities
+    "WHEAT": "ZW=F",
+    "CORN": "ZC=F",
+    "SOYBEAN": "ZS=F",
+    "COFFEE": "KC=F",
+    "COCOA": "CC=F",
+    "SUGAR": "SB=F",
+    "COTTON": "CT=F",
 }
 
 _YAHOO_UNLISTED_ASSETS: frozenset[str] = frozenset({

@@ -864,9 +864,11 @@ OFF_HOURS_HOLD_POLICY_ENV = "OFF_HOURS_HOLD_POLICY"
 CRYPTO_FORECAST_ENGINE_ENV = "CRYPTO_FORECAST_ENGINE"
 CRYPTO_FORECAST_UNIVERSE_ENV = "CRYPTO_FORECAST_UNIVERSE"
 STOCK_FORECAST_ENGINE_ENV = "STOCK_FORECAST_ENGINE"
+ALLOW_STOCK_ENGINE2_SHORT_ENV = "ALLOW_STOCK_ENGINE2_SHORT"
+COMMODITY_FORECAST_ENGINE_ENV = "COMMODITY_FORECAST_ENGINE"
 RESEARCH_MODE_ENV = "RESEARCH_MODE"
 FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD = 0.0030  # 0.30%/hari batas funding merugikan untuk Engine 2 Crypto
-STOCK_FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD = 0.0025  # 0.25%/hari batas funding merugikan Engine 2 Saham AS
+STOCK_FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD = 0.0025  # 0.25%/hari batas funding merugikan Engine 2 Saham AS & Komoditas
 
 CI_ENV_KNOBS: tuple[str, ...] = (
     "E5_SLIPPAGE_BASIS",
@@ -889,10 +891,39 @@ def is_crypto_forecast_engine_enabled() -> bool:
 
 
 def is_stock_forecast_engine_enabled() -> bool:
-    """True bila Engine 2 Saham AS LONG-ONLY Dip-Buy (S1 1h + S2 1d) aktif (default on)."""
+    """True bila Engine 2B Saham AS (LONG Dip-Buy & SHORT Fade, S1 1h + S2 1d) aktif (default on)."""
     return os.getenv(STOCK_FORECAST_ENGINE_ENV, "on").strip().lower() not in (
         "off", "false", "0", "no", "disabled"
     )
+
+
+def is_stock_forecast_short_enabled() -> bool:
+    """True bila leg SHORT pada Engine 2B Saham AS diizinkan (default true)."""
+    return os.getenv(ALLOW_STOCK_ENGINE2_SHORT_ENV, "true").strip().lower() not in (
+        "off", "false", "0", "no", "disabled"
+    )
+
+
+def is_commodity_forecast_engine_enabled() -> bool:
+    """True bila Engine 2 Komoditas aktif untuk seluruh komoditas Walt (LONG & SHORT, default on)."""
+    return os.getenv(COMMODITY_FORECAST_ENGINE_ENV, "on").strip().lower() not in (
+        "off", "false", "0", "no", "disabled"
+    )
+
+
+def is_commodity_asset(asset: str) -> bool:
+    """True bila simbol aset termasuk komoditas (baik whitelist inti maupun katalog komoditas aktif Walt)."""
+    sym = str(asset or "").strip().upper()
+    if not sym:
+        return False
+    if sym in ALLOWED_COMMODITIES:
+        return True
+    try:
+        import price_forecast
+        return sym in price_forecast.COMMODITY_SYMBOLS
+    except Exception as exc:
+        log.debug("is_commodity_asset fallback (%s): %s", sym, exc)
+        return False
 
 
 def get_crypto_forecast_universe_mode() -> Literal["all", "tier1"]:
@@ -954,7 +985,7 @@ def classify_asset_market_session(asset: str, now_utc: Optional[datetime] = None
             return "OPEN", "pasar Saham AS buka reguler"
         return "CLOSED_OVERNIGHT", "pasar Saham AS tutup overnight"
 
-    if sym in ALLOWED_COMMODITIES:
+    if is_commodity_asset(sym):
         if wd == 4 and preclose_min <= cur_min < close_min:
             return "PRE_CLOSE_WEEKEND", "pre-close akhir pekan Komoditas (libur akhir pekan)"
         if (wd == 4 and cur_min >= close_min) or wd == 5 or (wd == 6 and cur_min < comm_reopen_min):
@@ -1030,11 +1061,12 @@ def evaluate_off_hours_position_policy(
     else:
         is_profit_locked = False
 
-    is_forecast_stock = (
+    is_forecast_market = (
         getattr(pos, "signal_source", "funding") == "price_forecast"
-        and pos.base_asset in ALLOWED_STOCKS
+        and (pos.base_asset in ALLOWED_STOCKS or is_commodity_asset(pos.base_asset))
     )
-    if is_forecast_stock:
+    if is_forecast_market:
+        asset_lbl = "Komoditas" if is_commodity_asset(pos.base_asset) else "Saham AS"
         adverse_funding = max(0.0, -favorable_funding)
         if adverse_funding >= STOCK_FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD:
             return {
@@ -1043,7 +1075,7 @@ def evaluate_off_hours_position_policy(
                 "early_lock_sl": None,
                 "favorable_funding_daily": favorable_funding,
                 "reason": (
-                    f"Engine 2 Saham AS Adverse Funding ({session}): "
+                    f"Engine 2 {asset_lbl} Adverse Funding ({session}): "
                     f"biaya inap {adverse_funding*100:.3f}%/hari >= "
                     f"{STOCK_FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD*100:.2f}%/hari"
                 ),
@@ -1055,7 +1087,7 @@ def evaluate_off_hours_position_policy(
                     "session": session,
                     "early_lock_sl": None,
                     "favorable_funding_daily": favorable_funding,
-                    "reason": "Pre-Close Weekend Engine 2 Saham AS: belum profit-locked, hindari weekend gap 64.5h",
+                    "reason": f"Pre-Close Weekend Engine 2 {asset_lbl}: belum profit-locked, hindari weekend gap",
                 }
             return {
                 "action": "HOLD_PROTECT",
@@ -1069,7 +1101,7 @@ def evaluate_off_hours_position_policy(
             "session": session,
             "early_lock_sl": early_lock_sl,
             "favorable_funding_daily": favorable_funding,
-            "reason": f"Engine 2 Saham AS overnight hold ({session_note})",
+            "reason": f"Engine 2 {asset_lbl} overnight hold ({session_note})",
         }
 
     adverse_funding = max(0.0, -favorable_funding)
@@ -2056,13 +2088,11 @@ def _decide_go_nogo_ai(
             0.0,
         )
 
-    # Whitelist check: Engine 1 tetap 31 aset terkurasi; Engine 2 mencakup kontrak crypto likuid
-    # dan Saham AS (`ALLOWED_STOCKS`, LONG-ONLY Dip-Buy); Komoditas tetap hanya di Engine 1.
+    # Whitelist check: Engine 1 tetap 31 aset terkurasi; Engine 2 mencakup seluruh crypto likuid,
+    # Saham AS (`ALLOWED_STOCKS`, LONG & SHORT), dan seluruh komoditas aktif Walt (LONG & SHORT).
     if not is_forecast:
         if opp.base_asset not in ALLOWED_ASSETS:
             return "SKIP", f"aset {opp.base_asset} tidak masuk whitelist", 0.0
-    elif opp.base_asset in ALLOWED_COMMODITIES:
-        return "SKIP", f"Engine 2 belum diaktifkan untuk komoditas ({opp.base_asset})", 0.0
 
     # Cached research does not persist voter counts; use the research verdict, not count=0.
     if research is None:
@@ -2072,11 +2102,11 @@ def _decide_go_nogo_ai(
             str(getattr(research, "consensus", "") or "").strip().upper() in ("NO_DATA", "NONE", "UNKNOWN")):
         return "SKIP", "riset AI tidak tersedia / semua voter gagal atau unknown", 0.0
 
-    # Engine 2 Saham AS: LONG-ONLY Dip-Buy terverifikasi OOS + wajib riset segar & Earnings H-7
+    # Engine 2B Saham AS: LONG Dip-Buy & SHORT Fade (2 arah) + wajib riset segar & Earnings H-7
     if is_forecast and opp.base_asset in ALLOWED_STOCKS:
-        setup_lbl = opp.forecast_setup or "STOCK_DIP_LONG"
-        if opp.side != "long":
-            return "SKIP", f"Engine 2 Saham AS hanya mengizinkan LONG dip-buy ({opp.side.upper()} ditolak)", 0.0
+        setup_lbl = opp.forecast_setup or ("STOCK_DIP_LONG" if opp.side == "long" else "STOCK_FADE_SHORT")
+        if opp.side == "short" and not is_stock_forecast_short_enabled():
+            return "SKIP", "Engine 2B Saham AS SHORT dinonaktifkan (aktifkan lewat ALLOW_STOCK_ENGINE2_SHORT=true)", 0.0
         if research.days_to_earnings is not None and research.days_to_earnings <= 7:
             return "SKIP", f"Engine 2 ({setup_lbl}): earnings H-{research.days_to_earnings} -> SKIP", 0.0
         if research.consensus == "NO_DATA" or research.news_sentiment == "unknown":
@@ -2084,10 +2114,16 @@ def _decide_go_nogo_ai(
         p5 = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
         if p5 >= MAX_P5_RISK:
             return "SKIP", f"Engine 2 ({setup_lbl}): katalis risiko tinggi (P5={p5:.2f} >= {MAX_P5_RISK:.2f}) -> SKIP", 0.0
-        if research.news_sentiment == "bearish":
+        if opp.side == "long" and research.news_sentiment == "bearish":
             return (
                 "SKIP",
                 f"Engine 2 ({setup_lbl}): berita `bearish` (skor {research.final_score:+.2f}) berisiko falling knife -> SKIP",
+                0.0,
+            )
+        if opp.side == "short" and research.news_sentiment == "bullish":
+            return (
+                "SKIP",
+                f"Engine 2 ({setup_lbl}): berita `bullish` (skor {research.final_score:+.2f}) berisiko short squeeze -> SKIP",
                 0.0,
             )
         if (
@@ -3491,7 +3527,7 @@ def evaluate_and_apply_position_risk(
         }
 
     is_forecast_pos = getattr(pos, "signal_source", "funding") == "price_forecast"
-    if is_forecast_pos and pos.base_asset in ALLOWED_STOCKS:
+    if is_forecast_pos and (pos.base_asset in ALLOWED_STOCKS or is_commodity_asset(pos.base_asset)):
         flip_threshold = STOCK_FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD
     elif is_forecast_pos:
         flip_threshold = FORECAST_ADVERSE_FUNDING_CLOSE_THRESHOLD
@@ -5533,7 +5569,7 @@ def _scan_stock_engine2_opportunities(
     *,
     log_label: str = "ENGINE 2 STOCK",
 ) -> list[Opportunity]:
-    """Pindai kandidat Engine 2 Saham AS (`ALLOWED_STOCKS`, LONG-ONLY Dip-Buy) saat jam bursa AS buka."""
+    """Pindai kandidat Engine 2B Saham AS (`ALLOWED_STOCKS`, LONG & SHORT) saat jam bursa AS buka."""
     if not is_stock_forecast_engine_enabled():
         return []
     try:
@@ -5544,20 +5580,91 @@ def _scan_stock_engine2_opportunities(
             str(c.get("base_asset") or "").strip().upper() for c in contracts
         } & target_syms - {str(x).strip().upper() for x in exclude_assets}
         sig_cap = max(1, _cfg_int("stock_forecast_max_signals", 3))
+        allow_short = is_stock_forecast_short_enabled()
         fc_raw = price_forecast.scan_stock_price_opportunities(
             contracts,
             allowed_assets=target_stocks,
             exclude_assets=exclude_assets,
             min_vol_24h=MIN_VOL_24H,
             max_signals=sig_cap,
+            allow_short=allow_short,
         )
         log.info(
             f"🔎 [COVERAGE {log_label}] kandidat saham diperiksa: {len(ep_stock)} "
-            f"(max_signals={sig_cap}) → {len(fc_raw)} sinyal"
+            f"(max_signals={sig_cap}, short={'ON' if allow_short else 'OFF'}) → {len(fc_raw)} sinyal"
         )
         return _convert_forecast_dicts_to_opps(fc_raw, log_label)
     except Exception as exc:
         log.warning(f"Engine 2 Saham AS scan dilewati: {exc}")
+        return []
+
+
+def _rank_combined_opportunities(opps: list[Opportunity]) -> list[Opportunity]:
+    """Urutkan kandidat lintas Engine 1 & Engine 2 berdasarkan estimasi net edge setelah biaya × bobot kualitas aset.
+    Mencegah slot modal kecil dihabiskan oleh carry ber-edge tipis ketika ada sinyal Engine 2 ber-edge jauh lebih tinggi.
+    """
+    if len(opps) <= 1:
+        return opps
+
+    def _quality_weight(asset: str) -> float:
+        a = str(asset or "").upper()
+        if a in SAFE_HAVEN_ASSETS:
+            return 1.15
+        if a in HIGH_VOL_ASSETS:
+            return 0.85
+        return 1.0
+
+    def _net_edge_score(opp: Opportunity) -> float:
+        is_fc = getattr(opp, "signal_source", "funding") == "price_forecast"
+        if is_fc:
+            edge = float(getattr(opp, "expected_net_edge_pct", 0.0) or 0.0)
+        else:
+            slip = max(0.0, float(getattr(opp, "price_slippage", 0.0) or 0.0))
+            rt_cost = max(0.0028, 0.0018 + slip)
+            edge = abs(float(opp.funding_daily or 0.0)) - rt_cost
+        return edge * _quality_weight(opp.base_asset)
+
+    return sorted(opps, key=_net_edge_score, reverse=True)
+
+
+def _scan_commodity_engine2_opportunities(
+    contracts: list[dict],
+    target_commodities: Optional[set[str]],
+    exclude_assets: set[str],
+    *,
+    log_label: str = "ENGINE 2 COMMODITY",
+) -> list[Opportunity]:
+    """Pindai SEMUA komoditas aktif Walt (`target_commodities=None` -> seluruh komoditas Walt, LONG & SHORT)."""
+    if not is_commodity_forecast_engine_enabled():
+        return []
+    try:
+        import price_forecast
+
+        excluded = {str(x).strip().upper() for x in exclude_assets}
+        target_syms = {str(x).strip().upper() for x in target_commodities} if target_commodities is not None else None
+        ep_comm = {
+            str(c.get("base_asset") or "").strip().upper()
+            for c in contracts
+            if price_forecast.is_commodity_contract(c)
+        } - excluded
+        if target_syms is not None:
+            ep_comm &= target_syms
+        sig_cap = max(1, _cfg_int("stock_forecast_max_signals", 3))
+        fc_raw = price_forecast.scan_commodity_price_opportunities(
+            contracts,
+            allowed_assets=target_syms,
+            exclude_assets=exclude_assets,
+            min_vol_24h=MIN_VOL_24H,
+            max_signals=sig_cap,
+            allow_short=True,
+        )
+        log.info(
+            f"🔎 [COVERAGE {log_label}] komoditas aktif Walt diperiksa: {len(ep_comm)} "
+            f"(max_signals={sig_cap}, LONG+SHORT) → {len(fc_raw)} sinyal"
+        )
+        return _convert_forecast_dicts_to_opps(fc_raw, log_label)
+    except Exception as exc:
+        log.warning(f"Engine 2 Komoditas scan dilewati: {exc}")
         return []
 
 
@@ -5589,13 +5696,27 @@ def daily_scan(client: WaltClient, now_utc: Optional[datetime] = None) -> dict:
         if us_open_scan
         else []
     )
-    fc_all_opps = fc_crypto_opps + fc_stock_opps
+    comm_open_scan = classify_asset_market_session("XAU", now_utc=now_utc)[0] == "OPEN"
+    fc_comm_opps = (
+        _scan_commodity_engine2_opportunities(
+            contracts["contracts"],
+            None,
+            exclude_assets={o.base_asset for o in opps} | {o.base_asset for o in fc_crypto_opps} | {o.base_asset for o in fc_stock_opps},
+            log_label="DAILY_SCAN ENGINE 2 COMMODITY",
+        )
+        if comm_open_scan
+        else []
+    )
+    fc_all_opps = fc_crypto_opps + fc_stock_opps + fc_comm_opps
     if fc_crypto_opps:
         opps.extend(fc_crypto_opps)
         crypto_opps.extend(fc_crypto_opps)
     if fc_stock_opps:
         opps.extend(fc_stock_opps)
         market_opps.extend(fc_stock_opps)
+    if fc_comm_opps:
+        opps.extend(fc_comm_opps)
+        market_opps.extend(fc_comm_opps)
     m_gear, m_int, m_reason = _update_regime_state("market", market_opps, mark_executed=False)
     c_gear, c_int, c_reason = _update_regime_state("crypto", crypto_opps, mark_executed=False)
     log.info(f"⚙️ [EXECUTION GEAR] Market: {m_gear} ({m_int}m) | Crypto: {c_gear} ({c_int}m)")
@@ -6393,7 +6514,7 @@ def market_execute(
 
     category_key: Literal["market", "crypto"] = "crypto" if target_universe == ALLOWED_CRYPTO else "market"
 
-    # Engine 2 (Crypto 24/7 Mean-Reversion Fade + Saham AS LONG-ONLY Dip-Buy saat bursa AS buka)
+    # Engine 2 (Crypto 24/7 + Saham AS 2-arah saat bursa AS buka + seluruh Komoditas aktif Walt 2-arah saat sesi komoditas buka)
     if category_key == "crypto":
         fc_opps = _scan_crypto_engine2_opportunities(
             contracts_data["contracts"],
@@ -6403,15 +6524,34 @@ def market_execute(
         )
         if fc_opps:
             opps.extend(fc_opps)
-    elif category_key == "market" and us_stocks_open and (target_universe & ALLOWED_STOCKS):
-        fc_stock_opps = _scan_stock_engine2_opportunities(
-            contracts_data["contracts"],
-            target_universe & ALLOWED_STOCKS,
-            exclude_assets={o.base_asset for o in opps},
-            log_label="ENGINE 2 STOCK",
-        )
-        if fc_stock_opps:
-            opps.extend(fc_stock_opps)
+    elif category_key == "market":
+        if us_stocks_open and (target_universe & ALLOWED_STOCKS):
+            fc_stock_opps = _scan_stock_engine2_opportunities(
+                contracts_data["contracts"],
+                target_universe & ALLOWED_STOCKS,
+                exclude_assets={o.base_asset for o in opps},
+                log_label="ENGINE 2 STOCK",
+            )
+            if fc_stock_opps:
+                opps.extend(fc_stock_opps)
+        comm_open = classify_asset_market_session("XAU", now_utc=now_utc)[0] == "OPEN"
+        if comm_open:
+            comm_target: Optional[set[str]] = None
+            if universe is not None:
+                comm_in_u = {a for a in target_universe if is_commodity_asset(a)}
+                comm_target = comm_in_u if comm_in_u else set()
+            if comm_target is None or comm_target:
+                fc_comm_opps = _scan_commodity_engine2_opportunities(
+                    contracts_data["contracts"],
+                    comm_target,
+                    exclude_assets={o.base_asset for o in opps},
+                    log_label="ENGINE 2 COMMODITY",
+                )
+                if fc_comm_opps:
+                    opps.extend(fc_comm_opps)
+
+    if len(opps) > 1:
+        opps = _rank_combined_opportunities(opps)
 
     gear_label, gear_interval_min, gear_reason = _update_regime_state(
         category_key, opps, mark_executed=True
