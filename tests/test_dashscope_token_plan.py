@@ -73,8 +73,9 @@ def test_dashscope_only_swarm_forces_all_voters_and_aggregator_to_qwen(monkeypat
     class _FakeQwenOnly:
         def __init__(self):
             self.called_models: list[str] = []
+            self._effective_models: dict[str, str] = {}  # L6: kontrak client baru
 
-        def chat_json(self, messages, model=None, timeout=None):
+        def chat_json(self, messages, model=None, timeout=None, caller_tag=""):
             self.called_models.append(model or "")
             joined = " ".join(str(m.get("content", "")) for m in messages)
             if "per_parameter_final" in joined:
@@ -119,7 +120,7 @@ def test_qwen_client_skips_v2_clamp_when_same_model_and_skips_qwen_plus_on_token
     monkeypatch.delenv("DASHSCOPE_BASE_URL", raising=False)
     monkeypatch.setattr(llm_research, "MODEL_V1", "qwen3.8-flash")
     monkeypatch.setattr(llm_research, "MODEL_V2", "qwen3.8-flash")
-    monkeypatch.setattr(llm_research, "_V2_TIMED_OUT_MODELS", set())
+    monkeypatch.setattr(llm_research, "_V2_TIMED_OUT_MODELS", {})  # L8: dict per (model, caller_tag)
 
     calls: list[tuple[str, float | None]] = []
 

@@ -172,6 +172,7 @@ def main() -> int:
 
     import walt_bot
     from walt_bot import WaltClient
+    from tools import require_diagnostic_idle
 
     import argparse
     parser = argparse.ArgumentParser(description="Satu order nyata untuk mengukur slippage (write path).")
@@ -194,6 +195,10 @@ def main() -> int:
                         help="pantau kelangsungan posisi sampai --hold-seconds lalu berhenti "
                              "(tidak mengukur slippage keluar; default = langsung close)")
     args = parser.parse_args()
+
+    # T3: probe ini MEMBUKA ORDER NYATA - jangan bertabrakan dengan run trading aktif
+    if require_diagnostic_idle("slippage_probe") != 0:
+        return 2
 
     client = WaltClient()
     print("slippage_probe - SATU order nyata untuk mengukur slippage murni")

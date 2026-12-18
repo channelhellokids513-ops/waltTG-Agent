@@ -131,7 +131,13 @@ def validate_strategy_dict(raw: dict[str, Any], strict: bool = False) -> dict[st
             elif ptype == "int":
                 if isinstance(val, bool):
                     raise ValueError(f"{k} bukan int")
-                ival = int(val)
+                # F-8 (keputusan pemilik 2026-12-18): koersi int diam-diam (12.7 -> 12)
+                # menipu operator tentang nilai efektif. Tolak nilai berpecahan, konsisten
+                # dengan penolakan ketat jalur float.
+                f_ival = float(val)
+                if f_ival != int(f_ival):
+                    raise ValueError(f"{k} harus bilangan bulat, menerima {val!r} (F-8 tolak koersi pecahan)")
+                ival = int(f_ival)
                 if not (spec["min"] <= ival <= spec["max"]):
                     raise ValueError(f"Nilai {k}={ival} di luar batas [{spec['min']}, {spec['max']}]")
                 if k == "capital_stage_a_yyyymmdd" and ival != 0:
@@ -296,7 +302,11 @@ def update_strategy_param(
             raise ValueError(f"Nilai {k} harus di antara {spec['min']} dan {spec['max']}.")
         parsed: Any = round(val, 6)
     elif ptype == "int":
-        parsed = int(float(raw_value.strip()))
+        # F-8: tolak nilai berpecahan (mis. "12.7") alih-alih membulatkan diam-diam ke 12
+        _f_raw = float(raw_value.strip())
+        if _f_raw != int(_f_raw):
+            raise ValueError(f"Nilai {k} harus bilangan bulat (menerima '{raw_value.strip()}').")
+        parsed = int(_f_raw)
         if not (spec["min"] <= parsed <= spec["max"]):
             raise ValueError(f"Nilai {k} harus di antara {spec['min']} dan {spec['max']}.")
     elif ptype == "bool":

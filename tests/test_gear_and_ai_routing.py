@@ -49,8 +49,9 @@ def _dummy_aggregator_payload() -> dict:
 class _FakeQwenClient:
     def __init__(self):
         self.called_models: list[str] = []
+        self._effective_models: dict[str, str] = {}  # L6: kontrak client baru
 
-    def chat_json(self, messages, model=None):
+    def chat_json(self, messages, model=None, timeout=None, caller_tag=""):
         self.called_models.append(model or "default")
         joined = " ".join(str(m.get("content", "")) for m in (messages or []))
         if "per_parameter_final" in joined:
@@ -61,8 +62,9 @@ class _FakeQwenClient:
 class _FakeGeminiClient:
     def __init__(self):
         self.called_models: list[str] = []
+        self._effective_models: dict[str, str] = {}  # L6: kontrak client baru
 
-    def chat_json(self, prompt, system_instruction=None, model=None):
+    def chat_json(self, prompt, system_instruction=None, model=None, timeout=None, caller_tag=""):
         self.called_models.append(model or "default")
         if "per_parameter_final" in str(prompt or ""):
             return _dummy_aggregator_payload()
