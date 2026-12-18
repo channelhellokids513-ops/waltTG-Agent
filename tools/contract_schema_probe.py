@@ -23,6 +23,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import require_diagnostic_idle  # noqa: E402
 from walt_bot import WaltClient  # noqa: E402
 
 SIZE_KEY_HINTS = ("size", "limit", "max", "min", "margin", "quote", "step")
@@ -41,6 +42,9 @@ def _as_contract_rows(payload: Any) -> list[dict]:
 
 
 def main() -> int:
+    # T3: jangan sentuh refresh token single-use saat ada run trading aktif di CI
+    if require_diagnostic_idle("contract_schema_probe") != 0:
+        return 2
     client = WaltClient()
     try:
         payload = client.list_contracts()

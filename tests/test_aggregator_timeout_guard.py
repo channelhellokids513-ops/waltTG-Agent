@@ -180,7 +180,7 @@ def test_qwen_client_v2_25s_timeout_and_circuit_breaker(monkeypatch):
     """Attempt pertama MODEL_V2 dibatasi 25s, fallback ke MODEL_V1 saat ReadTimeout, dan memutus sirkuit call V2 berikutnya."""
     import json
 
-    monkeypatch.setattr(llm_research, "_V2_TIMED_OUT_MODELS", set())
+    monkeypatch.setattr(llm_research, "_V2_TIMED_OUT_MODELS", {})  # L8: dict per (model, caller_tag)
     calls: list[tuple[str, float | None]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -200,7 +200,8 @@ def test_qwen_client_v2_25s_timeout_and_circuit_breaker(monkeypatch):
     assert out1 == {"ok": True}
     assert calls[0] == (llm_research.MODEL_V2, llm_research.V2_PRIMARY_TIMEOUT_SEC)
     assert calls[1] == (llm_research.MODEL_V1, llm_research.V2_FALLBACK_TIMEOUT_SEC)
-    assert llm_research.MODEL_V2 in llm_research._V2_TIMED_OUT_MODELS
+    # L8: penanda kini dict[(model, caller_tag)]; panggilan di sini tanpa caller_tag
+    assert (llm_research.MODEL_V2, "") in llm_research._V2_TIMED_OUT_MODELS
 
     out2 = qc.chat_json([{"role": "user", "content": "hi 2"}], model=llm_research.MODEL_V2)
     assert out2 == {"ok": True}

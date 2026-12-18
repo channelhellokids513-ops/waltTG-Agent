@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import sheet_logger  # noqa: E402
+from tools import require_diagnostic_idle  # noqa: E402
 from walt_bot import EXPECTED_HOLD_HOURS, TAKER_FEE_PER_SIDE  # noqa: E402
 
 READ_ONLY_TOOLS = frozenset({
@@ -364,6 +365,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Ukur biaya round-trip nyata (read-only, tidak pernah menulis apa pun).")
     parser.add_argument("--hold-hours", type=float, default=EXPECTED_HOLD_HOURS)
     args = parser.parse_args()
+
+    # T3: jangan sentuh refresh token single-use saat ada run trading aktif di CI
+    if require_diagnostic_idle("contract_economics") != 0:
+        return 2
 
     try:
         from walt_bot import WaltClient

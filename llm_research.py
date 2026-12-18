@@ -34,6 +34,7 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 import threading
 import time
 from datetime import datetime, timezone
@@ -150,7 +151,36 @@ AGGREGATOR_TOTAL_BUDGET_SEC = 75.0
 V2_PRIMARY_TIMEOUT_SEC = 25.0
 V2_FALLBACK_TIMEOUT_SEC = 20.0
 _DASHSCOPE_SEMAPHORE = threading.Semaphore(4)
-_V2_TIMED_OUT_MODELS: set[str] = set()
+# L8: penanda timeout V2 kini ber-cooldown & dipisah PER VOTER (bukan per nama model).
+# Default MODEL_V2 == MODEL_V4_GLM == "glm-5.3-prime", jadi tanpa pemisahan, satu timeout
+# V2 diam-diam mengalihkan seluruh sisa proses (termasuk V4 GLM) ke V1 — keragaman lenyap
+# setelah satu insiden transient. Kunci `(model, caller_tag)` + cooldown agar sedan penanda.
+_V2_TIMED_OUT_MODELS: dict[tuple[str, str], float] = {}
+V2_TIMEOUT_COOLDOWN_SEC = 300.0  # L8: 5 menit cooldown sebelum mencoba model V2 lagi
+
+
+def _v2_timeout_key(model: str, caller_tag: str) -> tuple[str, str]:
+    return (model or "", caller_tag or "")
+
+
+def _v2_is_timed_out(model: str, caller_tag: str = "") -> bool:
+    """L8: True bila (model, caller_tag) sedang dalam cooldown timeout."""
+    expiry = _V2_TIMED_OUT_MODELS.get(_v2_timeout_key(model, caller_tag))
+    return expiry is not None and time.monotonic() < expiry
+
+
+def _v2_mark_timed_out(model: str, caller_tag: str = "") -> None:
+    """L8: tandai (model, caller_tag) timeout selama V2_TIMEOUT_COOLDOWN_SEC."""
+    _V2_TIMED_OUT_MODELS[_v2_timeout_key(model, caller_tag)] = (
+        time.monotonic() + V2_TIMEOUT_COOLDOWN_SEC
+    )
+
+
+# L7: deadline fase voter swarm — budget per-call & budget total fase 4 voter paralel
+# (audit: satu vendor lambat/hang memperpanjang riset per aset hingga 60s; pada daily-scan
+# 31 aset dengan guard < 6 menit ini menggerus margin job).
+VOTER_CALL_TIMEOUT_SEC = 25.0
+VOTER_PHASE_BUDGET_SEC = 40.0
 
 RESEARCH_MODE_ENV = "RESEARCH_MODE"
 SINGLE_ANALYST_CALL_TIMEOUT_SEC = 30.0
@@ -200,8 +230,12 @@ def get_research_mode() -> Literal["oak_single", "swarm"]:
 def _parse_json_lenient(raw_text: str) -> dict[str, Any]:
     """Parse JSON dari respons LLM secara tangguh (<think>, markdown fence, trailing comma, raw newline)."""
     text = str(raw_text or "").strip()
-    if "<think>" in text:
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    # L9 (keputusan pemilik 2026-12-18): strip blok thinking HANYA bila jadi prefiks
+    # (regex di-anchor ke awal, case-insensitive). Regex lama non-anchored bisa
+    # memotong string JSON yang nilai teksnya memuat kalimat ber-tag.
+    # Dukung tag (model GLM) dan bentuk teks polos (kompatibel test lama).
+    if re.match(r"^\s*(?:<think>|thinking\b)", text, flags=re.IGNORECASE):
+        text = re.sub(r"^\s*(?:<think>.*?</think>|thinking\b.*?\bresponse\b)", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if text.startswith("```json"):
         text = text[7:].strip()
     elif text.startswith("```"):
@@ -276,6 +310,10 @@ class Research:
     # siklus 3/4 voter tidak lagi dilaporkan sebagai siklus sehat.
     voter_failures: list[str] = field(default_factory=list)
     voters_attempted: int = 0  # jumlah voter yang dijalankan untuk aset ini (denominator rasio)
+    # L6 (keputusan pemilik 2026-12-18): model EFEKTIF tiap voter (nama model yang benar-benar
+    # dipakai setelah fallback ClassAI/DashScope). Hanya untuk keterangan & log duplikasi suara;
+    # suara tetap dihitung apa adanya (keputusan: "tandai saja, tetap dihitung").
+    effective_models: dict[str, str] = field(default_factory=dict)
     earnings_status: str = "unknown"  # unknown | ok | no_data | past_only | http_error:<kode> | exception:<tipe> | no_crumb
     secondary_provider: str = "gemini"  # "oak_single" | "gemini" (Idle) | "glm" (multi-opportunity > 1)
     headlines: list[str] = field(default_factory=list)
@@ -318,6 +356,10 @@ class QwenClient:
             raise ValueError("DASHSCOPE_API_KEY belum di-set!")
         self.model = model
         self.base_url = resolve_dashscope_base_url(self.api_key, base_url=base_url)
+        # L6: model EFEKTIF per tag pemanggil (V2/V4_GLM) yang benar-benar dipakai setelah
+        # fallback 404/429/chain. Voter berbagi satu objek QwenClient secara paralel,
+        # jadi catat per tag, bukan atribut tunggal (race).
+        self._effective_models: dict[str, str] = {}
         self.client = httpx.Client(
             base_url=self.base_url,
             headers={
@@ -355,13 +397,19 @@ class QwenClient:
         messages: list[dict],
         model: Optional[str] = None,
         timeout: Optional[float] = None,
+        caller_tag: str = "",
     ) -> dict:
-        """Kirim request ke DashScope dengan response_format JSON (mendukung Qwen & GLM)."""
+        """Kirim request ke DashScope dengan response_format JSON (mendukung Qwen & GLM).
+
+        `caller_tag` (L8) memisahkan penanda timeout PER PEMANGGIL: default
+        MODEL_V2 == MODEL_V4_GLM == "glm-5.3-prime", jadi tanpa tag satu timeout V2
+        ikut mengalihkan V4 GLM. Pemanggil voter meneruskan tag-nya (`V2`, `V4_GLM`).
+        """
         target_model = model or self.model
         is_real_http = isinstance(self.client, httpx.Client)
         active_model = target_model
         if is_real_http and active_model == MODEL_V2 and MODEL_V1 != MODEL_V2:
-            if active_model in _V2_TIMED_OUT_MODELS and MODEL_V1:
+            if _v2_is_timed_out(target_model, caller_tag) and MODEL_V1:
                 active_model = MODEL_V1
                 timeout = float(timeout) if timeout is not None else V2_FALLBACK_TIMEOUT_SEC
             else:
@@ -437,6 +485,8 @@ class QwenClient:
             r.raise_for_status()
             data = r.json()
             content = data["choices"][0]["message"]["content"]
+            if caller_tag:
+                self._effective_models[caller_tag] = str(req_payload.get("model") or active_model)
             return _parse_json_lenient(content)
 
         try:
@@ -444,7 +494,7 @@ class QwenClient:
         except (json.JSONDecodeError, httpx.TimeoutException) as exc:
             if active_model == MODEL_V2 and MODEL_V1 and MODEL_V1 != MODEL_V2:
                 if is_real_http and isinstance(exc, httpx.TimeoutException):
-                    _V2_TIMED_OUT_MODELS.add(target_model)
+                    _v2_mark_timed_out(target_model, caller_tag)
                 if is_real_http:
                     post_kwargs["timeout"] = V2_FALLBACK_TIMEOUT_SEC
                 log.info(f"DashScope {active_model} retry cepat via {MODEL_V1} ({type(exc).__name__})...")
@@ -486,6 +536,10 @@ class GeminiClient:
         ).strip().rstrip("/")
         self.model = self._clean_model_name(model or MODEL_V3)
         self.client = httpx.Client(timeout=45.0)
+        # L6: model EFEKTIF per tag pemanggil (V3/V4) yang benar-benar dipakai setelah
+        # fallback ClassAI. Voter 3 & 4 berbagi SATU objek GeminiClient secara paralel,
+        # jadi tidak boleh atribut tunggal (race); kunci pakai tag pemanggil.
+        self._effective_models: dict[str, str] = {}
 
     @staticmethod
     def _clean_model_name(model_name: str) -> str:
@@ -505,8 +559,14 @@ class GeminiClient:
         system_instruction: Optional[str] = None,
         model: Optional[str] = None,
         timeout: Optional[float] = None,
+        caller_tag: str = "",
     ) -> dict:
-        """Kirim prompt ke ClassAI Router OpenAI-compatible (`/chat/completions`) atau Google native."""
+        """Kirim prompt ke ClassAI Router OpenAI-compatible (`/chat/completions`) atau Google native.
+
+        `caller_tag` (L6): identitas pemanggil (mis. `V3`/`V4`) untuk mencatat model EFEKTIF
+        yang benar-benar dipakai setelah fallback ClassAI. Two voter memakai satu objek
+        GeminiClient secara paralel, jadi catatan tersimpan per tag, bukan atribut tunggal.
+        """
         target_model = self._clean_model_name(model or self.model)
         req_timeout = float(timeout) if timeout is not None else 45.0
 
@@ -534,6 +594,8 @@ class GeminiClient:
             }
             r = self.client.post(url, headers=headers, json=payload, timeout=req_timeout)
             r.raise_for_status()
+            if caller_tag:
+                self._effective_models[caller_tag] = target_model
             return self._parse_response(r.json())
 
         # Default: OpenAI-compatible endpoint (https://router.classai.id/v1/chat/completions)
@@ -570,6 +632,8 @@ class GeminiClient:
                 r = self.client.post(url, headers=headers, json=payload, timeout=req_timeout)
 
             r.raise_for_status()
+            if caller_tag:
+                self._effective_models[caller_tag] = payload.get("model") or target_model
             return self._parse_response(r.json())
         except (json.JSONDecodeError, httpx.HTTPError) as exc:
             if payload.get("model") != GEMINI_CLASSAI_FALLBACK_MODEL:
@@ -580,6 +644,8 @@ class GeminiClient:
                 payload["model"] = GEMINI_CLASSAI_FALLBACK_MODEL
                 r = self.client.post(url, headers=headers, json=payload, timeout=req_timeout)
                 r.raise_for_status()
+                if caller_tag:
+                    self._effective_models[caller_tag] = payload.get("model") or target_model
                 return self._parse_response(r.json())
             raise
 
@@ -1002,8 +1068,13 @@ def run_voter_1(
         raw = qwen.chat_json(
             [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
             model=MODEL_V1,
+            timeout=VOTER_CALL_TIMEOUT_SEC,
+            caller_tag="V1",
         )
-        return _extract_voter_params(raw, "V1_qwen_turbo")
+        res = _extract_voter_params(raw, "V1_qwen_turbo")
+        if res is not None:
+            res["effective_model"] = str(qwen._effective_models.get("V1") or MODEL_V1)
+        return res
     except Exception as e:
         log.warning(f"Voter 1 (Qwen-Turbo) error for {ticker}: {e}")
         return None
@@ -1030,8 +1101,13 @@ def run_voter_2(
         raw = qwen.chat_json(
             [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
             model=MODEL_V2,
+            caller_tag="V2",
+            timeout=VOTER_CALL_TIMEOUT_SEC,
         )
-        return _extract_voter_params(raw, "V2_qwen_plus")
+        res = _extract_voter_params(raw, "V2_qwen_plus")
+        if res is not None:
+            res["effective_model"] = str(qwen._effective_models.get("V2") or MODEL_V2)
+        return res
     except Exception as e:
         log.warning(f"Voter 2 (Qwen-Plus) error for {ticker}: {e}")
         return None
@@ -1055,8 +1131,12 @@ def run_voter_3(
         + UNIFIED_VOTER_SCHEMA_PROMPT.replace("{voter_id}", "V3_gemini_flash")
     )
     try:
-        raw = gemini.chat_json(user_prompt, system_instruction=sys_prompt, model=MODEL_V3)
-        return _extract_voter_params(raw, "V3_gemini_flash")
+        raw = gemini.chat_json(user_prompt, system_instruction=sys_prompt, model=MODEL_V3,
+                               timeout=VOTER_CALL_TIMEOUT_SEC, caller_tag="V3")
+        res = _extract_voter_params(raw, "V3_gemini_flash")
+        if res is not None:
+            res["effective_model"] = str(gemini._effective_models.get("V3") or MODEL_V3)
+        return res
     except Exception as e:
         log.warning(f"Voter 3 (Gemini-Flash) error for {ticker}: {e}")
         return None
@@ -1081,8 +1161,12 @@ def run_voter_4(
         + UNIFIED_VOTER_SCHEMA_PROMPT.replace("{voter_id}", "V4_gemini_pro")
     )
     try:
-        raw = gemini.chat_json(user_prompt, system_instruction=sys_prompt, model=MODEL_V4)
-        return _extract_voter_params(raw, "V4_gemini_pro")
+        raw = gemini.chat_json(user_prompt, system_instruction=sys_prompt, model=MODEL_V4,
+                               timeout=VOTER_CALL_TIMEOUT_SEC, caller_tag="V4")
+        res = _extract_voter_params(raw, "V4_gemini_pro")
+        if res is not None:
+            res["effective_model"] = str(gemini._effective_models.get("V4") or MODEL_V4)
+        return res
     except Exception as e:
         log.warning(f"Voter 4 (Gemini-Pro) error for {ticker}: {e}")
         return None
@@ -1109,8 +1193,13 @@ def run_voter_3_glm(
         raw = qwen.chat_json(
             [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
             model=MODEL_V3_GLM,
+            timeout=VOTER_CALL_TIMEOUT_SEC,
+            caller_tag="V3_GLM",
         )
-        return _extract_voter_params(raw, "V3_glm_fast")
+        res = _extract_voter_params(raw, "V3_glm_fast")
+        if res is not None:
+            res["effective_model"] = str(qwen._effective_models.get("V3_GLM") or MODEL_V3_GLM)
+        return res
     except Exception as e:
         log.warning(f"Voter 3 ({MODEL_V3_GLM}) error for {ticker}: {e}")
         return None
@@ -1138,8 +1227,13 @@ def run_voter_4_glm(
         raw = qwen.chat_json(
             [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
             model=MODEL_V4_GLM,
+            caller_tag="V4_GLM",
+            timeout=VOTER_CALL_TIMEOUT_SEC,
         )
-        return _extract_voter_params(raw, "V4_glm_prime")
+        res = _extract_voter_params(raw, "V4_glm_prime")
+        if res is not None:
+            res["effective_model"] = str(qwen._effective_models.get("V4_GLM") or MODEL_V4_GLM)
+        return res
     except Exception as e:
         log.warning(f"Voter 4 ({MODEL_V4_GLM}) error for {ticker}: {e}")
         return None
@@ -1859,7 +1953,7 @@ def research_stock(
         )
 
     # 1. Jalankan 4 Voters secara Paralel (Swarm Voting)
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 
     voter_verdicts: dict[str, dict] = {}
     voter_failures: list[str] = []
@@ -1875,26 +1969,60 @@ def research_stock(
             tasks[executor.submit(run_voter_3, gemini, ticker, headlines, strategy_context)] = "V3_gemini_flash"
             tasks[executor.submit(run_voter_4, gemini, ticker, headlines, strategy_context)] = "V4_gemini_pro"
 
-        for future in as_completed(tasks):
-            voter_name = tasks[future]
-            try:
-                res = future.result()
-            except Exception as e:
-                voter_failures.append(voter_name)
-                log.warning(f"Execution {voter_name} error: {e}")
-                continue
-            if res:
-                voter_verdicts[voter_name] = res
-            else:
-                # run_voter_* menelan exception-nya sendiri dan mengembalikan None: tanpa cabang
-                # ini, voter yang mati 100% (kasus qwen-turbo 404) tidak pernah tercatat gagal.
-                voter_failures.append(voter_name)
+        # L7 (keputusan pemilik 2026-12-18): deadline GLOBAL untuk fase voter.
+        # Sebelumnya as_completed menunggu semua future tanpa batas — satu vendor lambat/hang
+        # memperpanjang riset per aset hingga 60s (kap HTTP default), menggerus margin
+        # daily-scan 31 aset dengan guard < 6 menit. Budget fase ini memotongnya;
+        # voter yang belum selesai dicatat jujur sebagai voter_failures (tidak senyap).
+        try:
+            _done_iter = as_completed(tasks, timeout=VOTER_PHASE_BUDGET_SEC)
+            for future in _done_iter:
+                voter_name = tasks[future]
+                try:
+                    res = future.result()
+                except Exception as e:
+                    voter_failures.append(voter_name)
+                    log.warning(f"Execution {voter_name} error: {e}")
+                    continue
+                if res:
+                    voter_verdicts[voter_name] = res
+                else:
+                    # run_voter_* menelan exception-nya sendiri dan mengembalikan None: tanpa cabang
+                    # ini, voter yang mati 100% (kasus qwen-turbo 404) tidak pernah tercatat gagal.
+                    voter_failures.append(voter_name)
+        except FuturesTimeout:
+            late = [name for fut, name in tasks.items() if not fut.done()]
+            for fut in tasks:
+                fut.cancel()
+            voter_failures.extend(late)
+            log.warning(
+                f"Swarm {ticker}: fase voter melewati budget {VOTER_PHASE_BUDGET_SEC:.0f}s — "
+                f"voter yang belum selesai tercatat gagal: {', '.join(sorted(late)) or 'none'}"
+            )
 
     if voter_failures:
         log.warning(
             f"Swarm terdegradasi untuk {ticker}: {len(voter_verdicts)}/{len(tasks)} voter berhasil; "
             f"gagal: {', '.join(sorted(voter_failures))}"
         )
+
+    # L6 (keputusan pemilik 2026-12-18): kumpulkan model EFEKTIF tiap voter (setelah fallback
+    # ClassAI/DashScope). Hanya tanda + log; suara tetap dihitung apa adanya.
+    effective_models: dict[str, str] = {}
+    for _voter_name, _verdict in voter_verdicts.items():
+        _eff = str(_verdict.get("effective_model") or "").strip()
+        if _eff:
+            effective_models[_voter_name] = _eff
+    _model_owner: dict[str, list[str]] = {}
+    for _voter_name, _eff_model in effective_models.items():
+        _model_owner.setdefault(_eff_model, []).append(_voter_name)
+    for _eff_model, _owners in _model_owner.items():
+        if len(_owners) > 1:
+            log.warning(
+                f"L6 {ticker}: duplikasi model efektif '{_eff_model}' dipakai voter "
+                f"{', '.join(sorted(_owners))} — dua suara berasal dari satu model (tanda saja, "
+                "tetap dihitung sesuai keputusan pemilik 2026-12-18)"
+            )
 
     voters_count = len(voter_verdicts)
     if voters_count == 0:
@@ -2032,6 +2160,7 @@ def research_stock(
         earnings_status=earnings_status,
         voter_failures=voter_failures,
         voters_attempted=len(tasks),
+        effective_models=effective_models,
         secondary_provider=active_secondary,
         headlines=list(headlines),
         oak_context_block=oak_block,

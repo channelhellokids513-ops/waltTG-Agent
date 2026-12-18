@@ -1067,6 +1067,23 @@ def _rank_side(
     return magnets, pull
 
 
+def _rejected_centroids(pools: list["LiquidityPool"], index: int, window_bars: int) -> list[float]:
+    """PF-2: centroid pool REJECTED yang masih dalam window sinyal.
+
+    FSM menahan pool REJECTED selama `lifecycle_event_display_bars`, jadi pada bar
+    setelah reject pool masih tersedia dengan `resolution_bar` lama. Filter ini
+    menerima `0 <= index - resolution_bar <= rejection_window_bars` sehingga sinyal
+    V5 (Rejected->Comfort) tidak hanya menembak pada bar reject itu sendiri
+    (keputusan pemilik 2026-12-18).
+    """
+    return [
+        pool.centroid
+        for pool in pools
+        if pool.state == REJECTED
+        and 0 <= index - pool.resolution_bar <= window_bars
+    ]
+
+
 def _add_htf(
     side: SidePools, price: float, source: str, weight: float, index: int, current_atr: float, params: GravityParams
 ) -> None:
@@ -1188,10 +1205,14 @@ def analyze_market_gravity(
                     net_gravity=((up_pull - dn_pull) / total_i * 100.0) if total_i > 0 else 0.0,
                     bullish_pressure=(up_pull / total_i * 100.0) if total_i > 0 else 50.0,
                     upper=up_magnets, lower=dn_magnets,
-                    rejected_up=[pool.centroid for pool in upper.pools
-                                 if pool.state == REJECTED and pool.resolution_bar == index],
-                    rejected_down=[pool.centroid for pool in lower.pools
-                                   if pool.state == REJECTED and pool.resolution_bar == index],
+                    # PF-2 (keputusan pemilik 2026-12-18): window sinyal Rejected diperlebar dari
+                    # hanya bar reject itu sendiri menjadi `rejection_window_bars` bar setelahnya.
+                    # FSM menahan pool REJECTED selama lifecycle_event_display_bars, jadi pada bar
+                    # berikutnya pool masih tersedia dengan resolution_bar lama — tanpa window ini
+                    # V5 (Rejected->Comfort) praktis hanya menembak 1 candle 4h dan mudah terlewat
+                    # karena data delay.
+                    rejected_up=_rejected_centroids(upper.pools, index, params.rejection_window_bars),
+                    rejected_down=_rejected_centroids(lower.pools, index, params.rejection_window_bars),
                     accepted_up=[pool.centroid for pool in upper.pools
                                  if pool.state == ACCEPTED and pool.resolution_bar == index],
                     accepted_down=[pool.centroid for pool in lower.pools

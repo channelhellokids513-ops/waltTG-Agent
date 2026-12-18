@@ -31,6 +31,7 @@ from typing import Any, Optional
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import require_diagnostic_idle  # noqa: E402
 from walt_bot import WaltClient  # noqa: E402
 
 DEFAULT_ASSET = "BTC"   # likuiditas tertinggi = bentuk payload paling representatif
@@ -176,6 +177,10 @@ def main() -> int:
 
     print("preview_schema_probe - bentuk payload PREVIEW order (prepare; NOL execute)")
     print("=" * 88)
+
+    # T3: jangan sentuh refresh token single-use saat ada run trading aktif di CI
+    if require_diagnostic_idle("preview_schema_probe") != 0:
+        return 2
 
     client = _guard_execution(WaltClient())
     try:
