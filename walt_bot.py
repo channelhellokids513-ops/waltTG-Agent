@@ -2477,21 +2477,134 @@ def _plan_fill_reanchor(
     return {"tp": tp, "sl": sl, "drift": drift, "fill": float(fill_price)}
 
 
-def _preview_has_protective_stop(preview: object, side: str, price: float) -> bool:
+ALLOW_PREVIEW_WITHOUT_STOP_ECHO_ENV = "ALLOW_PREVIEW_WITHOUT_STOP_ECHO"
+_LAST_OPEN_FAILURE_LOCAL = __import__("threading").local()
+
+
+def allow_preview_without_stop_echo() -> bool:
+    """True (default) bila respons preview Walt yang `ok=True` + `confirmationToken` valid
+    tetapi tidak meng-echo ulang field `autoClose`/`stopLoss` tetap diizinkan lanjut ke execute
+    (selama SL valid sudah dikirim & proteksi pasca-fill `_confirm_or_reapply_protective_stop` aktif)."""
+    raw = (os.getenv(ALLOW_PREVIEW_WITHOUT_STOP_ECHO_ENV, "true") or "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def _set_last_open_failure(reason: str) -> None:
+    _LAST_OPEN_FAILURE_LOCAL.reason = str(reason or "").strip()
+
+
+def _get_last_open_failure(default: str = "risk check / min size check gagal") -> str:
+    val = str(getattr(_LAST_OPEN_FAILURE_LOCAL, "reason", "") or "").strip()
+    return val or default
+
+
+def _summarize_preview_keys(preview: object, max_depth: int = 3) -> str:
+    """Rangkum HANYA struktur nama kunci JSON respons preview (tanpa nilai/token apa pun)."""
+    if not isinstance(preview, dict):
+        return type(preview).__name__
+
+    def _walk(obj: Any, depth: int) -> Any:
+        if isinstance(obj, dict):
+            if depth >= max_depth:
+                return f"dict({len(obj)})"
+            return {str(k): _walk(v, depth + 1) for k, v in sorted(obj.items())}
+        if isinstance(obj, list):
+            return f"list({len(obj)})"
+        if obj is None:
+            return "None"
+        return type(obj).__name__
+
+    try:
+        return json.dumps(_walk(preview, 0), separators=(",", ":"))[:260]
+    except Exception as exc:
+        return f"keys={sorted(str(k) for k in preview.keys())[:10]} ({type(exc).__name__})"
+
+
+def _extract_preview_stop_candidate(preview: dict) -> tuple[bool, Any]:
+    """Cari field `autoClose`/`stopLoss` di berbagai variasi schema respons `perps_prepare_order_place`.
+    Return `(field_present, stop_obj)`:
+    - `field_present=True` bila payload memuat container `autoClose`/`auto_close` atau field `stopLoss`/`stop_loss`
+      (meskipun nilainya `None`/`{}` — wajib tetap ditolak fail-closed).
+    - `field_present=False` bila payload sama sekali tidak meng-echo field stop/autoClose.
+    """
+    action = preview.get("action") if isinstance(preview.get("action"), dict) else None
+    request = action.get("request") if isinstance(action, dict) and isinstance(action.get("request"), dict) else None
+
+    containers: list[dict] = []
+    for cand in (
+        request,
+        action,
+        preview.get("preview") if isinstance(preview.get("preview"), dict) else None,
+        preview.get("order") if isinstance(preview.get("order"), dict) else None,
+        preview.get("summary") if isinstance(preview.get("summary"), dict) else None,
+        preview.get("result") if isinstance(preview.get("result"), dict) else None,
+        preview,
+    ):
+        if isinstance(cand, dict):
+            containers.append(cand)
+
+    for box in containers:
+        for ac_key in ("autoClose", "auto_close"):
+            if ac_key in box:
+                ac = box.get(ac_key)
+                if not isinstance(ac, dict):
+                    return True, None
+                for sl_key in ("stopLoss", "stop_loss", "sl"):
+                    if sl_key in ac:
+                        return True, ac.get(sl_key)
+                return True, None
+        for sl_key in ("stopLoss", "stop_loss", "stopLossPrice", "stop_loss_price"):
+            if sl_key in box:
+                return True, box.get(sl_key)
+
+    return False, None
+
+
+def _preview_has_protective_stop(
+    preview: object,
+    side: str,
+    price: float,
+    *,
+    sent_sl: Optional[float] = None,
+) -> bool:
     if not isinstance(preview, dict):
         return False
-    action = preview.get("action")
-    request = action.get("request") if isinstance(action, dict) else None
-    auto_close = request.get("autoClose") if isinstance(request, dict) else None
-    stop = auto_close.get("stopLoss") if isinstance(auto_close, dict) else None
-    if not isinstance(stop, dict) or stop.get("action") == "delete":
-        return False
-    stop_price = _parse_positive_finite_float(stop.get("priceQuote"))
     reference = _parse_positive_finite_float(price)
-    return bool(stop_price and reference and (
-        (side == "long" and stop_price < reference) or
-        (side == "short" and stop_price > reference)
-    ))
+    if not reference:
+        return False
+
+    has_field, stop = _extract_preview_stop_candidate(preview)
+    if has_field:
+        if isinstance(stop, dict):
+            if stop.get("action") == "delete":
+                return False
+            stop_price = None
+            for px_key in ("priceQuote", "price_quote", "triggerPrice", "trigger_price", "stopPrice", "stop_price", "price"):
+                if px_key in stop:
+                    stop_price = _parse_positive_finite_float(stop.get(px_key))
+                    if stop_price is not None:
+                        break
+        else:
+            stop_price = _parse_positive_finite_float(stop)
+        return bool(stop_price and (
+            (side == "long" and stop_price < reference) or
+            (side == "short" and stop_price > reference)
+        ))
+
+    # Payload Walt ok=True + confirmationToken tetapi tidak meng-echo field autoClose/stopLoss:
+    # hanya izinkan bila ALLOW_PREVIEW_WITHOUT_STOP_ECHO aktif dan sent_sl yang dikirim valid searah.
+    if (
+        allow_preview_without_stop_echo()
+        and preview.get("ok") is True
+        and bool(preview.get("confirmationToken"))
+        and sent_sl is not None
+    ):
+        sl_val = _parse_positive_finite_float(sent_sl)
+        return bool(sl_val and (
+            (side == "long" and sl_val < reference) or
+            (side == "short" and sl_val > reference)
+        ))
+    return False
 
 
 def _flag_unprotected_position(opp: "Opportunity", order_id: Optional[str], margin: float) -> None:
@@ -2599,11 +2712,14 @@ def open_position(
     di-retry. Margin yang benar-benar terpakai dicatat di `actual_margin` supaya `deployed`,
     buffer kas, dan Executions_Log presisi.
     """
+    _set_last_open_failure("")
     if entry_paused():
+        _set_last_open_failure("ENTRY_PAUSED aktif")
         log.warning("ENTRY_PAUSED: entry dibatalkan")
         return None
     unprotected = unprotected_positions_block_entry()
     if unprotected:
+        _set_last_open_failure(f"entry diblokir: posisi tanpa proteksi ({unprotected})")
         log.error(
             f"ENTRY DIBLOKIR: {unprotected}. Selesaikan proteksi posisi tersebut (pasang SL "
             "atau tutup) dan hapus entri 'unprotected_positions' di logs/market_regime.json."
@@ -2613,6 +2729,7 @@ def open_position(
     if resolved is None:
         resolved = resolve_order_margin(client, opp, margin, leverage)
         if resolved is None:
+            _set_last_open_failure("min size / resolve margin gagal")
             return None
     margin, price = resolved
 
@@ -2641,19 +2758,33 @@ def open_position(
             opp.contract_id, opp.side, leverage, margin, price, tp=tp, sl=sl
         )
     except Exception as e:
+        _set_last_open_failure(f"preview error ({type(e).__name__})")
         log.error(f"{opp.base_asset}: preview with TP/SL gagal ({e}); order dibatalkan")
         return None
 
     if not isinstance(preview, dict) or not preview.get("ok"):
         risk_detail = preview.get("risk", {}) if isinstance(preview, dict) else preview
+        _set_last_open_failure(f"risk check bursa ditolak: {str(risk_detail)[:120]}")
         log.error(f"{opp.base_asset}: risk check gagal: {risk_detail}")
         return None
-    if not _preview_has_protective_stop(preview, opp.side, price) or not preview.get("confirmationToken"):
-        log.error(f"{opp.base_asset}: preview tidak memiliki stop protektif atau token; order dibatalkan")
+    if not preview.get("confirmationToken") or not _preview_has_protective_stop(preview, opp.side, price, sent_sl=sl):
+        keys_summary = _summarize_preview_keys(preview)
+        _set_last_open_failure("preview tanpa stop protektif atau confirmationToken")
+        log.error(
+            f"{opp.base_asset}: preview tidak memiliki stop protektif atau token "
+            f"(keys={keys_summary}); order dibatalkan"
+        )
         return None
+    _has_echo, _ = _extract_preview_stop_candidate(preview)
+    if not _has_echo:
+        log.info(
+            f"{opp.base_asset}: preview ok tanpa echo autoClose "
+            f"(keys={_summarize_preview_keys(preview)}); lanjut execute + konfirmasi SL pasca-fill"
+        )
 
     if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
         rem_min = get_job_remaining_minutes()
+        _set_last_open_failure(f"sisa waktu job terlalu mepet ({rem_min:.1f}m)")
         log.warning(
             f"{opp.base_asset}: skip open_position sebelum execute(token) — sisa waktu job "
             f"{rem_min:.1f}m < ambang {AUTO_CLOSE_RETRY_BUDGET_MIN:.1f}m"
@@ -2717,10 +2848,17 @@ def open_position(
                     opp.contract_id, opp.side, leverage, retry_margin, price, tp=tp, sl=sl)
                 if not isinstance(retry_preview, dict) or not retry_preview.get("ok"):
                     detail = retry_preview.get("risk", {}) if isinstance(retry_preview, dict) else retry_preview
+                    _set_last_open_failure(f"retry min-size preview ditolak: {str(detail)[:120]}")
                     log.error(f"{opp.base_asset}: retry min-size preview gagal: {detail}")
                     return None
-                if not _preview_has_protective_stop(retry_preview, opp.side, price) or not retry_preview.get("confirmationToken"):
-                    log.error(f"{opp.base_asset}: retry preview tanpa stop protektif atau token; dibatalkan")
+                if not retry_preview.get("confirmationToken") or not _preview_has_protective_stop(
+                    retry_preview, opp.side, price, sent_sl=sl
+                ):
+                    _set_last_open_failure("retry preview tanpa stop protektif atau confirmationToken")
+                    log.error(
+                        f"{opp.base_asset}: retry preview tanpa stop protektif atau token "
+                        f"(keys={_summarize_preview_keys(retry_preview)}); dibatalkan"
+                    )
                     return None
                 if entry_paused():
                     log.warning("ENTRY_PAUSED: retry entry dibatalkan sebelum execute")
@@ -2750,6 +2888,7 @@ def open_position(
         isinstance(result, dict)
         and (result.get("ok") is False or "error" in result or result.get("status") == "failed")
     ):
+        _set_last_open_failure(f"execute ditolak bursa ({str(result)[:100]})")
         log.error(f"{opp.base_asset}: execute(token) mengembalikan kegagalan: {result}")
         return None
 
@@ -6372,9 +6511,10 @@ def scan_with_research(
                         existing_contracts.add(opp.contract_id)
                         active_slot_count += 1
                     else:
+                        fail_reason = _get_last_open_failure("risk / min size check gagal")
                         executions.append({
                             "asset": asset, "side": opp.side, "leverage": MAX_LEVERAGE, "verdict": "FAILED",
-                            "reason": "risk / min size check gagal",
+                            "reason": fail_reason,
                         })
                 except Exception as e:
                     log.error(f"  ERROR {asset}: {e}")
@@ -6961,10 +7101,11 @@ def market_execute(
                 record_entry_execution(opp.base_asset)
                 deployed += actual_margin
             else:
-                log.warning(f"  FAILED {opp.base_asset}: preview / risk check gagal")
+                fail_reason = _get_last_open_failure("risk check / min size check gagal")
+                log.warning(f"  FAILED {opp.base_asset}: {fail_reason}")
                 executions.append({
                     "asset": opp.base_asset, "side": opp.side, "leverage": MAX_LEVERAGE, "verdict": "FAILED",
-                    "reason": f"risk check / min size check gagal (verdict={verdict})",
+                    "reason": f"{fail_reason} (verdict={verdict})",
                 })
         except Exception as e:
             log.error(f"  ERROR {opp.base_asset}: {e}")
