@@ -156,7 +156,10 @@ def test_meta_aggregator_rule_based_aligns_qwen_and_glm():
     assert agg["vendor_alignment"] == "both_agree"
 
 
-def test_gear_bootstrap_counts_missing_research_but_not_failed_research(monkeypatch):
+def test_gear_bootstrap_counts_missing_or_failed_research_for_crypto(monkeypatch):
+    # P1-5 (keputusan pemilik 2026-12-18): riset hilang/gagal TIDAK memblokir crypto/komoditas.
+    # Riset None (tanpa cache) dan riset failed (NO_DATA) sama-sama bukan pemveto — keduanya
+    # ikut dihitung sebagai peluang (nilai "potensi" untuk anggaran gear tetap terjaga).
     monkeypatch.setenv("ALLOW_ENGINE1_SHORT", "true")
     assets = sorted(walt_bot.ALLOWED_CRYPTO)[:2]
     opps = [walt_bot.Opportunity(contract_id=i, base_asset=asset, funding_daily=0.006,
@@ -167,9 +170,16 @@ def test_gear_bootstrap_counts_missing_research_but_not_failed_research(monkeypa
         narrative="failed", confidence=0.0, fetched_at="2026-11-23T15:00:00+00:00",
         consensus="NO_DATA",
     )
-    assert walt_bot.count_go_opportunities(opps, researches={assets[1]: failed}) == 1
-    assert walt_bot.decide_go_nogo(opps[0], None)[0] == "SKIP"
-    assert walt_bot.decide_go_nogo(opps[1], failed)[0] == "SKIP"
+    assert walt_bot.count_go_opportunities(opps, researches={assets[1]: failed}) == 2
+    assert walt_bot.decide_go_nogo(opps[0], None)[0] == "GO"
+    assert walt_bot.decide_go_nogo(opps[1], failed)[0] == "GO"
+    # Semangat desain tetap: AI hanya boleh MENURUNKAN — riset yang bertentangan memveto.
+    opposed = llm_research.Research(
+        ticker=assets[0], days_to_earnings=None, news_sentiment="bullish",
+        narrative="bullish", confidence=0.8, fetched_at="2026-11-23T15:00:00+00:00",
+        consensus="STRONG", overall_consensus_level="STRONG",
+    )
+    assert walt_bot.decide_go_nogo(opps[0], opposed)[0] == "SKIP"
 
 
 def test_gear_four_tiers_and_gear3_lifts_research_caps(monkeypatch, tmp_path):

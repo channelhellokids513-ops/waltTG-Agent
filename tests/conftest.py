@@ -14,6 +14,24 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# Determinisme batch 2 (2026-12-18): netralkan env AI yang bocor dari .env lokal
+# (Token Plan: DASHSCOPE_BASE_URL=token-plan..., DASHSCOPE_ONLY_SWARM=true, model
+# qwen3.8-flash/deepseek) agar hasil pytest SAMA di semua mesin dan CI. Pemilik
+# memang memakai Token Plan untuk runtime, tetapi TEST harus menguji DEFAULT KODE
+# seperti CI (runner bersih). Test yang sengaja menguji nilai env men-set-nya sendiri
+# lewat monkeypatch.setenv / setenv + reload module (mis. test_dashscope_token_plan).
+_NEUTRAL_AI_ENV = (
+    "DASHSCOPE_ONLY_SWARM", "DASHSCOPE_BASE_URL", "DASHSCOPE_MODEL",
+    "DASHSCOPE_MODEL_V1", "DASHSCOPE_MODEL_V3_GLM", "DASHSCOPE_MODEL_V4_GLM",
+    "DASHSCOPE_MODEL_AGG", "DASHSCOPE_MODEL_AGG_FALLBACK", "DASHSCOPE_API_KEY",
+    "DASHSCOPE_API_GEMINI_KEY", "GEMINI_BASE_URL", "GEMINI_MODEL", "GEMINI_MODEL_V4",
+    "CLASSAI_MODEL_AGG", "CLASSAI_MODEL_AGG_FALLBACK", "MULTI_OPP_GLM_FALLBACK",
+    "RESEARCH_MODE", "OAK_MCP_ENABLED", "OAK_MCP_URL", "OAK_MCP_PREMIUM",
+    "OAK_MCP_CLIENT_ID", "OAK_MCP_REFRESH_TOKEN", "OAK_MCP_ACCESS_TOKEN",
+)
+for _k in _NEUTRAL_AI_ENV:
+    os.environ.pop(_k, None)
+
 # Install before importing application modules or collecting tests. This is a Python-level
 # guard, not an OS sandbox: child processes must not be launched without separate isolation.
 def _network_blocked(*args, **kwargs):

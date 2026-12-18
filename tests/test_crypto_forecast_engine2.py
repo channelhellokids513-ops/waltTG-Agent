@@ -218,16 +218,20 @@ def test_crypto_execute_opens_engine2_trade_and_saves_meta(monkeypatch):
     ticker="SOL", days_to_earnings=None, news_sentiment="unknown", narrative="",
     confidence=0.0, fetched_at="", consensus="NO_DATA",
 )])
-def test_engine2_skips_unavailable_research(research):
+def test_engine2_crypto_tidak_diblokir_by_riset_hilang(research):
+    # P1-5 (keputusan pemilik 2026-12-18): riset hilang HANYA memblokir saham (E3);
+    # crypto/komoditas TIDAK diblokir — Engine 2 crypto lolos dengan sinyal murni/degradasi.
     opp = Opportunity(
         contract_id=22, base_asset="SOL", funding_daily=0.0008,
         volume_24h=30_000_000.0, max_leverage=2, side="short",
         signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
     )
     verdict, reason, multiplier = walt_bot.decide_go_nogo(opp, research)
-    assert verdict == "SKIP"
-    assert "riset" in reason
-    assert multiplier == 0.0
+    # P1-5: poinnya TIDAK diblokir saat riset hilang (bukan SKIP). Riset None -> GO murni;
+    # objek riset rusak (unknown/NO_DATA, vendor default split) -> HALF proteksi — masih
+    # tetap tidak memblokir entry crypto.
+    assert verdict in ("GO", "HALF"), reason
+    assert multiplier > 0.0
 
 
 def test_crypto_execute_respects_kill_switch_off(monkeypatch):
@@ -607,12 +611,24 @@ def test_decide_go_nogo_allows_non_whitelist_crypto_only_on_engine2():
     v1, _, _ = walt_bot.decide_go_nogo(opp_e1, res_neutral)
     assert v1 == "SKIP"
 
+    # K1 (keputusan pemilik 2026-12-18): memecoin di-blacklist PERMANEN di SEMUA jalur
+    # Engine — termasuk Engine 2 mode `all` yang sebelumnya lolos. DOGE kini SKIP di
+    # kedua Engine; gunakan HYPE (non-whitelist, non-memecoin) untuk membuktikan Engine 2
+    # tetap boleh ke aset non-whitelist.
     opp_e2 = Opportunity(
         contract_id=8, base_asset="DOGE", funding_daily=0.0005, volume_24h=20_000_000.0,
         max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
     )
-    v2, _, _ = walt_bot.decide_go_nogo(opp_e2, res_neutral)
-    assert v2 == "GO"
+    v2, reas2, _ = walt_bot.decide_go_nogo(opp_e2, res_neutral)
+    assert v2 == "SKIP"
+    assert "blacklist memecoin" in reas2
+
+    opp_nonmeme = Opportunity(
+        contract_id=9, base_asset="HYPE", funding_daily=0.0005, volume_24h=35_000_000.0,
+        max_leverage=2, side="short", signal_source="price_forecast", forecast_setup="V5_4H_REJ_COMFORT",
+    )
+    v2b, _, _ = walt_bot.decide_go_nogo(opp_nonmeme, res_neutral)
+    assert v2b == "GO"
 
     # Engine 2B Saham AS (LONG & SHORT) dan Engine 2 Komoditas (LONG & SHORT) kini aktif saat riset netral
     opp_stock_e2 = Opportunity(

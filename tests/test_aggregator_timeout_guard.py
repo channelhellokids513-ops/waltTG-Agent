@@ -98,8 +98,9 @@ def test_meta_aggregator_budget_exhausted_falls_back_to_rule_based(monkeypatch):
             raise AssertionError("Tidak boleh memanggil LLM saat budget waktu sudah habis")
 
     agg = llm_research.run_meta_aggregator(_ShouldNotCall(), "SPY", verdicts, pre, gemini=_ShouldNotCall())
-    assert "aggregator_model" not in agg
-    assert "Sintesis Swarm AI" in agg["justification"]
+    # K2: fallback rule-based WAJIB ditandai — konsumen tidak boleh mengira ini penalaran LLM.
+    assert agg.get("aggregator_model") == "rule-based"
+    assert "Sintesis DETERMINISTIK" in agg["justification"]
 
 
 def test_scan_with_research_stops_research_loop_when_job_time_low(monkeypatch):

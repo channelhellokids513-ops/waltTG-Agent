@@ -193,6 +193,9 @@ console.log("7. baris 1 tanpa label: data tidak pernah ditimpa");
   const sheet = new MockSheet("Daily_Scans", [["", "", ""], ["X", "Y", "Z"]], { maxCols: 26 });
   const res = runDoPost(sheet, { sheet: "Daily_Scans", header: ["a", "b"], records: [{ a: 1, b: 2 }] });
   check("warning muncul", res.header_warning === "row1_has_no_labels_write_skipped", res);
+  check("W-1: status error + error key", res.status === "error" && res.error === "row1_has_no_labels_write_skipped", res);
+  check("W-1: nol baris ditulis", res.rows_added === 0, res);
+  check("W-1: tidak ada baris baru di sheet", sheet.rows.length === 2, sheet.rows.length);
   check("isi lama utuh", String(sheet.rows[1]) === "X,Y,Z", sheet.rows[1]);
 }
 

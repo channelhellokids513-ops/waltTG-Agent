@@ -164,6 +164,50 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _csv_get(row: dict, *keys: str, default: str = "") -> str:
+    """Baca kolom CSV memakai kunci header yang sebenarnya ("PnL ($)", "Alasan Close", ...).
+
+    Toleran terhadap varian header lama ("pnl_usd", "closed_at", dll): nilai pertama
+    yang tidak kosong yang ditemukan yang dipakai.
+    """
+    for key in keys:
+        value = row.get(key)
+        if value is not None and str(value).strip() != "":
+            return str(value)
+    return default
+
+
+def _closed_history_stats(csv_path: Path) -> tuple[int, int, float]:
+    """Statistik realized dari logs/closed_history.csv (header baku CLOSED_POSITIONS_HEADERS).
+
+    Mengembalikan (closed_count, wins, realized_sum). Var kunci lama "pnl_usd"/"realized_pnl"
+    tetap dibaca bila ditemukan supaya file migrasi tidak kehilangan data.
+    """
+    closed_count = 0
+    wins = 0
+    realized_sum = 0.0
+    if not csv_path.exists():
+        return closed_count, wins, realized_sum
+    with csv_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for row in csv.DictReader(f):
+            pnl = _safe_float(_csv_get(row, "PnL ($)", "pnl_usd", "realized_pnl"))
+            closed_count += 1
+            realized_sum += pnl
+            if pnl > 0:
+                wins += 1
+    return closed_count, wins, realized_sum
+
+
+def _history_row_line(row: dict, ts_trim: int = 16) -> str:
+    """Format satu baris histori penutupan; kunci baris = header CSV aktual (DictReader)."""
+    asset = _csv_get(row, "Asset", "asset", "base_asset", default="?")
+    side = _csv_get(row, "Sisi", "side", default="?").upper()
+    pnl = _safe_float(_csv_get(row, "PnL ($)", "pnl_usd", "realized_pnl"))
+    reason = _csv_get(row, "Alasan Close", "close_reason", "reason", default="-")
+    ts = _csv_get(row, "Closed At (exchange)", "closed_at", "ts", default="-")[:ts_trim]
+    return f"• `{ts}` *{asset}* `{side}` | `${pnl:+.4f}` | _{reason}_"
+
+
 # =============================================================================
 # GUARD ANTI-TABRAK TOKEN SINGLE-USE + KEYBOARD MENU OWNER
 # =============================================================================
@@ -944,18 +988,7 @@ class WaltTelegramBot:
             max_slots = walt_bot.get_dynamic_max_slots(equity)
 
             # Realized stats dari closed_history.csv
-            closed_count = 0
-            wins = 0
-            realized_sum = 0.0
-            csv_path = Path("logs") / "closed_history.csv"
-            if csv_path.exists():
-                with csv_path.open("r", encoding="utf-8", errors="ignore") as f:
-                    for row in csv.DictReader(f):
-                        pnl = _safe_float(row.get("pnl_usd", row.get("realized_pnl", 0.0)))
-                        closed_count += 1
-                        realized_sum += pnl
-                        if pnl > 0:
-                            wins += 1
+            closed_count, wins, realized_sum = _closed_history_stats(Path("logs") / "closed_history.csv")
             win_rate = (wins / closed_count * 100.0) if closed_count else 0.0
 
             msg = (
@@ -1015,12 +1048,7 @@ class WaltTelegramBot:
             return
         lines = ["📜 *10 Penutupan Posisi Terbaru:*"]
         for r in reversed(rows[-10:]):
-            asset = r.get("asset") or r.get("base_asset") or "?"
-            side = (r.get("side") or "?").upper()
-            pnl = _safe_float(r.get("pnl_usd", r.get("realized_pnl", 0.0)))
-            reason = r.get("close_reason") or r.get("reason") or "-"
-            ts = (r.get("closed_at") or r.get("ts") or "-")[:16]
-            lines.append(f"• `{ts}` *{asset}* `{side}` | `${pnl:+.4f}` | _{reason}_")
+            lines.append(_history_row_line(r))
         self.api.send_message(chat_id, "\n".join(lines))
 
     def _cmd_chart(self, chat_id: int, asset: str, interval: str) -> None:

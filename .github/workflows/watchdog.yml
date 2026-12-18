@@ -9,7 +9,7 @@ name: Walt Risk Monitor Watchdog
 #   risk-monitor.yml    cadence 10 m  -> ambang  30 m (nilai warisan, dipertahankan)
 #   market-execute.yml  cadence 120 m -> ambang 300 m (2x cadence + grace 60 m)
 #   crypto-execute.yml  cadence 120 m -> ambang 300 m (2x cadence + grace 60 m)
-#   daily-scan.yml      cadence 720 m -> ambang 840 m (cadence + grace 120 m)
+#   daily-scan.yml      cadence 1200 m -> ambang 1320 m (cadence + grace 120 m; SPECS tools/watchdog_check.py dipertahankan)
 on:
   schedule:
     - cron: '0 * * * *'

@@ -347,6 +347,13 @@ def build_training_sample(
     ).strip().upper()
     narrative = str(getattr(research, "narrative", "") or "").strip()
 
+    # K2: hasil fallback rule-based (aggregator AI gagal) bukan penalaran LLM — TIDAK layak
+    # menjadi sampel pelatihan SFT walaupun sentimen/konsensusnya terlihat valid.
+    _agg_details = getattr(research, "aggregator_details", None) or {}
+    _agg_model = str(_agg_details.get("aggregator_model", "") or "").strip().lower()
+    if _agg_model == "rule-based":
+        return None
+
     # Saring data tidak bermutu (tanpa berita / semua voter gagal / narasi kosong)
     if sentiment not in ("bullish", "bearish", "neutral"):
         return None

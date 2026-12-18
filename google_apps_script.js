@@ -42,6 +42,25 @@ function doPost(e) {
 
     var incomingHeader = arrayOrNull_(data.header);
     var resolved = ensureHeader_(sheet, incomingHeader, arrayOrNull_(data.records));
+    // W-1: baris 1 tidak memuat label header (row1_has_no_labels_write_skipped).
+    // Menulis disini akan menghasilkan baris sampah (nilai salah kolom / baris kosong)
+    // padahal read-back akan melaporkan verified:true. Tolak TERANG-TERANGAN tanpa
+    // menulis apa pun: jangan append row, jangan klaim rows_added > 0.
+    if (resolved.warning === "row1_has_no_labels_write_skipped") {
+      return json_({
+        status: "error",
+        error: "row1_has_no_labels_write_skipped",
+        version: WALT_WEBHOOK_VERSION,
+        sheet: sheetName,
+        sheet_created: created,
+        header_warning: "row1_has_no_labels_write_skipped",
+        resolved_header: [],
+        rows_received: arrayOrNull_(data.records) ? arrayOrNull_(data.records).length : (arrayOrNull_(data.rows) || []).length,
+        rows_added: 0,
+        verified: false,
+        message: "Baris 1 tab '" + sheetName + "' tidak memuat label header; tulis dibatalkan supaya sheet tidak korup."
+      });
+    }
     var header = resolved.header;
     var records = recordsFrom_(data, header);
 

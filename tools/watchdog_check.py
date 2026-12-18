@@ -78,22 +78,39 @@ def _runner(run=None):
     return run if run is not None else RUNNER
 
 
-def _gh_json(args: list[str], run=None) -> list[dict]:
+# Sentinel usia ketika `gh` GAGAL menjawab (bukan 'belum pernah sukses'): batch 2 (2026-12-18)
+# menemukan kegagalan `gh` (returncode != 0 / rate-limit / keluaran bukan JSON) direpresentasikan
+# sebagai [] -> terbaca 'belum pernah sukses' -> alert + dispatch risk-monitor tiap jam padahal
+# trading sehat. Sekarang query yang gagal memakai sentinel ini; pemanggil TIDAK boleh alert/dispatch
+# dari kondisi ini.
+GH_QUERY_FAILED = object()
+
+
+def _gh_json(args: list[str], run=None) -> list[dict] | None:
+    """Jalankan `gh`; kembalikan daftar run, atau None bila `gh` gagal menjawab.
+
+    None sengaja dibedakan dari []: [] = query sukses dan (mungkin) belum ada run; None = query
+    gagal (network/rate-limit/token/invalid JSON) sehingga usia run tidak bisa dinilai.
+    """
     proc = _runner(run)(["gh", *args], capture_output=True, text=True, timeout=60)
     if getattr(proc, "returncode", 1) != 0:
-        print(f"[warn] gh gagal ({' '.join(args)}): {(getattr(proc, 'stderr', '') or '').strip()[:160]}")
-        return []
+        print(f"[warn] gh gagal ({' '.join(args)}): {(getattr(proc, 'stderr', '') or '').strip()[:160]} — usia tidak dinilai, tanpa alert/dispatch")
+        return None
     try:
         data = json.loads(getattr(proc, "stdout", "") or "[]")
     except json.JSONDecodeError:
-        print("[warn] keluaran gh bukan JSON")
-        return []
-    return data if isinstance(data, list) else []
+        print("[warn] keluaran gh bukan JSON — usia tidak dinilai, tanpa alert/dispatch")
+        return None
+    if not isinstance(data, list):
+        print("[warn] keluaran gh bukan daftar run — usia tidak dinilai, tanpa alert/dispatch")
+        return None
+    return data
 
 
-def latest_success_age_minutes(workflow: str, now: datetime, run=None) -> float | None:
-    """Usia (menit) run `success` terbaru untuk workflow; None bila belum pernah sukses.
+def latest_success_age_minutes(workflow: str, now: datetime, run=None) -> float | object:
+    """Usia (menit) run `success` terbaru untuk workflow.
 
+    None bila belum pernah sukses (query sukses); GH_QUERY_FAILED bila `gh` tidak menjawab.
     Query memakai daftar tanpa filter `--status` lalu disaring di Python karena endpoint
     GitHub dengan `--status success` memakai indeks terpisah yang bisa tertinggal puluhan menit.
     """
@@ -102,6 +119,8 @@ def latest_success_age_minutes(workflow: str, now: datetime, run=None) -> float 
          "--json", "createdAt,updatedAt,status,conclusion,databaseId"],
         run=run,
     )
+    if runs is None:
+        return GH_QUERY_FAILED
     ages: list[float] = []
     for r in runs:
         if str(r.get("status", "")).lower() != "completed":
@@ -125,12 +144,20 @@ def has_active_run(workflow: str, run=None) -> bool:
         ["run", "list", "--workflow", workflow, "--limit", "10", "--json", "status,databaseId"],
         run=run,
     )
+    if runs is None:
+        print(f"[warn] tidak bisa memeriksa run aktif `{workflow}` (gh gagal menjawab)")
+        return False
     return any(str(r.get("status", "")).lower() in ACTIVE_STATES for r in runs)
 
 
 def evaluate(rows: list[dict]) -> list[dict]:
     for row in rows:
         age = row["age_min"]
+        if age is GH_QUERY_FAILED:
+            row["query_failed"] = True
+            row["verdict"] = "QUERY FAILED (gh)"
+            continue
+        row["query_failed"] = False
         if age is None:
             row["verdict"] = "STALE (belum pernah sukses)"
         elif age <= row["threshold_min"]:
@@ -154,6 +181,7 @@ def collect_rows(now: datetime, run=None) -> list[dict]:
                 "age_min_first": age,
                 "age_min_recheck": None,
                 "rechecked": False,
+                "query_failed": False,
                 "source": spec["source"],
             }
         )
@@ -179,8 +207,10 @@ def recheck_stale_rows(
     delay_sec: float | None = None,
     sleep_fn=None,
 ) -> list[dict]:
-    """Konfirmasi ulang 1x bila ada workflow yang STALE agar lonjakan indeks GitHub tidak memicu alarm palsu."""
-    stale_rows = [r for r in rows if r.get("verdict") != "OK"]
+    """Konfirmasi ulang 1x bila ada workflow yang STALE agar lonjakan indeks GitHub tidak memicu alarm palsu.
+    Row yang query-nya GAGAL (gh tidak menjawab) tidak ikut di-recheck: menunggu 60 detik untuk
+    query yang kemungkinan besar gagal lagi hanya membuang waktu; siklus jam berikutnya menilai ulang."""
+    stale_rows = [r for r in rows if r.get("verdict") != "OK" and not r.get("query_failed")]
     if not stale_rows:
         return rows
     delay = _resolve_recheck_delay(delay_sec)
@@ -196,7 +226,9 @@ def recheck_stale_rows(
     return rows
 
 
-def _fmt_age(val: float | None) -> str:
+def _fmt_age(val: float | object | None) -> str:
+    if val is GH_QUERY_FAILED:
+        return "gh query gagal"
     return "belum pernah sukses" if val is None else f"{val:.1f} mnt"
 
 
@@ -245,7 +277,12 @@ def build_alert_text(stale_rows: list[dict]) -> str:
     names = ", ".join(f"`{r['workflow']}`" for r in stale_rows)
     lines = [f"⚠️ *WATCHDOG: {len(stale_rows)} workflow trading tidak sukses tepat waktu*", ""]
     for r in stale_rows:
-        age = "belum pernah sukses" if r["age_min"] is None else f"{r['age_min']:.0f} menit lalu"
+        if r.get("age_min") is GH_QUERY_FAILED:
+            age = "usia tidak diketahui (query gh gagal)"
+        elif r["age_min"] is None:
+            age = "belum pernah sukses"
+        else:
+            age = f"{r['age_min']:.0f} menit lalu"
         lines.append(
             f"• {r['label']} (`{r['workflow']}`): {age}; ambang {r['threshold_min']} mnt "
             f"(cadence {r['cadence_min']} mnt)"
@@ -295,6 +332,8 @@ def latest_run_age_minutes(workflow: str, now: datetime, run=None) -> float | No
         ["run", "list", "--workflow", workflow, "--limit", "5", "--json", "createdAt,updatedAt,status"],
         run=run,
     )
+    if runs is None:
+        return GH_QUERY_FAILED
     ages: list[float] = []
     for r in runs:
         ts_str = r.get("updatedAt") or r.get("createdAt")
@@ -331,6 +370,9 @@ def keep_watchdog_alive(now: datetime | None = None, run=None) -> int:
         return 0
 
     usia = latest_run_age_minutes(WATCHDOG_WORKFLOW, now, run=run)
+    if usia is GH_QUERY_FAILED:
+        print("[warn] gh gagal menjawab — usia watchdog tidak diketahui; keepalive dilewati tanpa dispatch.")
+        return 0
     if usia is not None and usia < WATCHDOG_KEEPALIVE_MIN:
         print(f"Watchdog terakhir berjalan {usia:.0f}m lalu (< {WATCHDOG_KEEPALIVE_MIN}m) — tidak perlu dispatch.")
         return 0
@@ -365,9 +407,15 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[warn] gagal menulis Step Summary: {exc}")
 
-    stale = [r for r in rows if r["verdict"] != "OK"]
+    failed = [r for r in rows if r.get("query_failed")]
+    for r in failed:
+        print(f"[warn] status `{r['workflow']}` tidak dinilai (gh gagal menjawab) — dicatat saja, tanpa alert/dispatch.")
+    stale = [r for r in rows if r["verdict"] != "OK" and not r.get("query_failed")]
     if not stale:
-        print("SEMUA Workflow SEHAT — tidak ada alert, tidak ada dispatch.")
+        if not failed:
+            print("SEMUA Workflow SEHAT — tidak ada alert, tidak ada dispatch.")
+        else:
+            print("Tidak ada workflow yang terbukti stale; query gagal hanya dicatat (lihat [warn] di atas).")
         return 0
 
     sent = send_alert(build_alert_text(stale))

@@ -94,6 +94,7 @@ jobs:
           GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID || secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SHEET_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEET_WEBHOOK_URL }}
           STRATEGY_CONFIG_JSON: ${{ vars.STRATEGY_CONFIG_JSON }}
+          JOB_TIMEOUT_MIN: "3"  # margin: timeout-minutes job 5 (setup 2-5 mnt + sejumlah langkah sebelum ini)
           LOG_REDACT: "true"
         run: |
           set -o pipefail
@@ -155,6 +156,7 @@ jobs:
           GOOGLE_SHEET_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEET_WEBHOOK_URL }}
           GH_PAT: ${{ secrets.GH_PAT || secrets.GH_PATH || secrets.GITHUB_PAT || secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          JOB_TIMEOUT_MIN: "3"  # margin: timeout-minutes job 5; aplikasi harus selesai sebelum GitHub mematikan job
           LOG_REDACT: "true"
           WALT_TOKEN_SYNC: "on"
         run: |
@@ -171,6 +173,7 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT || secrets.GH_PATH || secrets.GITHUB_PAT || secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           STRATEGY_CONFIG_JSON: ${{ vars.STRATEGY_CONFIG_JSON }}
+          JOB_TIMEOUT_MIN: "3"  # margin: timeout-minutes job 5; aplikasi harus selesai sebelum GitHub mematikan job
           LOG_REDACT: "true"
           WALT_TOKEN_SYNC: "on"  # R6-fix: refresh OAuth membakar token single-use => wajib menulis balik
         run: |
@@ -237,6 +240,7 @@ jobs:
           GOOGLE_SHEET_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEET_WEBHOOK_URL }}
           GH_PAT: ${{ secrets.GH_PAT || secrets.GH_PATH || secrets.GITHUB_PAT || secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          JOB_TIMEOUT_MIN: "3"  # margin: timeout-minutes job 5; aplikasi harus selesai sebelum GitHub mematikan job
           LOG_REDACT: "true"
           WALT_TOKEN_SYNC: "on"
         run: |
