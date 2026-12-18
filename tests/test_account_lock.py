@@ -146,7 +146,10 @@ def test_cli_account_lock_helpers(backend, monkeypatch):
 
     holder = walt_bot.cli_account_lock_enter("monitor")
     assert holder == "ci:monitor"
-    assert ("acquire", "ci:monitor", 1800) in seen
+    # P1-7: TTL lock disinkronkan dengan JOB_TIMEOUT_MIN (via env pada test ini = 20m)
+    acquired = [s for s in seen if s[0] == "acquire" and s[1] == "ci:monitor"]
+    assert len(acquired) == 1
+    assert 600.0 <= acquired[0][2] <= 1800.0
 
     walt_bot.cli_account_lock_exit(holder)
     assert ("release", "ci:monitor") in seen

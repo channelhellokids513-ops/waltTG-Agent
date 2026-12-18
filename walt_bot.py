@@ -63,6 +63,11 @@ ALLOWED_CRYPTO = {
 }
 ALLOWED_ASSETS = ALLOWED_STOCKS | ALLOWED_COMMODITIES | ALLOWED_CRYPTO
 
+# STRATEGY.md 2.3: memecoin & token spekulatif di-blacklist PERMANEN dari seluruh jalur Engine
+# (Engine 1 sudah otomatis dikecualikan lewat whitelist; blacklist ini menutup Engine 2 Crypto
+# mode `all` yang memindai seluruh kontrak likuid, bukan hanya bluechip).
+MEMECOIN_BLACKLIST = frozenset({ "GRAM", "PEPE", "DOGE", "SHIB", "WIF", "FARTCOIN", "POPCAT", "TRUMP" })
+
 # Ronde 8 (permintaan pemilik): AI swarm dulu hanya dinilai untuk saham; crypto & komoditas
 # dipotong langsung GO tanpa riset. Sekarang mereka ikut dinilai, TETAPI dengan aturan yang
 # sama pentingnya: AI hanya boleh MENURUNKAN (HALF/SKIP), tidak pernah menciptakan entry, dan
@@ -2093,14 +2098,23 @@ def _decide_go_nogo_ai(
     if not is_forecast:
         if opp.base_asset not in ALLOWED_ASSETS:
             return "SKIP", f"aset {opp.base_asset} tidak masuk whitelist", 0.0
+    elif opp.base_asset in MEMECOIN_BLACKLIST:
+        # K1: Engine 2 mode `all` tidak boleh membuka posisi memecoin (STRATEGY 2.3).
+        return "SKIP", f"aset {opp.base_asset} masuk blacklist memecoin permanen", 0.0
 
-    # Cached research does not persist voter counts; use the research verdict, not count=0.
-    if research is None:
-        return "SKIP", "riset basi / tidak tersedia", 0.0
-    if (str(getattr(research, "news_sentiment", "") or "").strip().lower() not in
-            ("bullish", "bearish", "neutral") or
-            str(getattr(research, "consensus", "") or "").strip().upper() in ("NO_DATA", "NONE", "UNKNOWN")):
-        return "SKIP", "riset AI tidak tersedia / semua voter gagal atau unknown", 0.0
+    # P1-5 (keputusan pemilik 2026-12-18): riset yang hilang hanya memblokir SAHAM
+    # (E3 — saham wajib riset segar). Crypto/komoditas TIDAK diblokir: komentar desain
+    # baris 42-46 menyatakan "riset yang hilang untuk crypto TIDAK memblokir (jalur baca
+    # riset sedang sakit - memblokir berarti berhenti trading diam-diam)". Implementasi lama
+    # meng-SKIP SEMUA aset saat research None / semua voter gagal; cabang crypto/komoditas
+    # di bawah kini menanganinya dengan log peringatan + skor aman (AI tidak boleh memveto).
+    research_unavailable = research is None or (
+        str(getattr(research, "news_sentiment", "") or "").strip().lower() not in
+        ("bullish", "bearish", "neutral") or
+        str(getattr(research, "consensus", "") or "").strip().upper() in ("NO_DATA", "NONE", "UNKNOWN")
+    )
+    if research_unavailable and opp.base_asset in ALLOWED_STOCKS:
+        return "SKIP", "riset basi / tidak tersedia (saham wajib riset segar E3)", 0.0
 
     # Engine 2B Saham AS: LONG Dip-Buy & SHORT Fade (2 arah) + wajib riset segar & Earnings H-7
     if is_forecast and opp.base_asset in ALLOWED_STOCKS:
@@ -2137,6 +2151,9 @@ def _decide_go_nogo_ai(
     # Engine 2 Crypto: Mean-Reversion Fade 2 arah terverifikasi OOS (AI sebagai filter P5/SPLIT/lawan arah)
     if is_forecast:
         setup_lbl = opp.forecast_setup or "ENGINE2_FADE"
+        if research is None or research_unavailable:
+            log.warning(f"Engine 2 ({setup_lbl}): riset AI tidak tersedia - sinyal fade murni (AI hanya penguat, tidak memveto crypto)")
+            return "GO", f"Engine 2 ({setup_lbl}) lolos tanpa riset AI (degradasi)", 1.0
         p5 = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
         if p5 >= MAX_P5_RISK:
             return "SKIP", f"Engine 2 ({setup_lbl}): katalis risiko tinggi (P5={p5:.2f} >= {MAX_P5_RISK:.2f}) -> SKIP", 0.0
@@ -2168,6 +2185,12 @@ def _decide_go_nogo_ai(
     if opp.base_asset in ALLOWED_COMMODITIES or opp.base_asset in ALLOWED_CRYPTO:
         label = "crypto bluechip" if opp.base_asset in ALLOWED_CRYPTO else "komoditas"
         base_reason = f"{label}, dynamic TP/SL carry capture"
+        if research is None or research_unavailable:
+            # P1-5 (keputusan pemilik 2026-12-18): riset None atau rusak (NO_DATA/unknown)
+            # diperlakukan sama — crypto/komoditas TIDAK diblokir; AI hanya menurunkan,
+            # bukan memveto. Log peringatan eksplisit + catatan input_health di pemanggil.
+            log.warning(f"{label}: riset AI tidak tersedia - lanjut tanpa filter AI (AI hanya menurunkan, bukan memblokir; P5/SPLIT guard nonaktif siklus ini)")
+            return "GO", f"{base_reason} (tanpa riset AI - degradasi)", 1.0
         p5 = research.p1_to_p7_scores.get("P5_risk_catalysts", 0.0) if research.p1_to_p7_scores else 0.0
         if p5 >= MAX_P5_RISK:
             return "SKIP", f"{label}: katalis risiko tinggi (P5={p5:.2f} >= {MAX_P5_RISK:.2f}) -> SKIP", 0.0
@@ -2830,67 +2853,105 @@ def open_position(
             result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
             applied_margin = float(reconciled.get("margin_quote") or applied_margin)
         else:
-            cap = max(requested_margin * 1.5, DEFAULT_MARGIN * 1.5)
-            retry_margin = round(applied_margin * 1.10, 2)
-            if retry_margin > cap:
-                log.error(f"{opp.base_asset}: retry min-size DITOLAK — margin {retry_margin:.2f} "
-                          f"melebihi plafon {cap:.2f}; tidak ada posisi dibuka")
-                return None
-            if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
-                log.warning(f"{opp.base_asset}: retry min-size dibatalkan — sisa waktu job tidak "
-                            f"cukup untuk memasang TP/SL setelahnya")
-                return None
-            log.warning(f"{opp.base_asset}: bursa menolak margin {applied_margin:.2f} "
-                        f"(min-size internal), retry SEKALI dengan {retry_margin:.2f}")
-            reconciled = None
+            # P1-1: rejection "min-size" TIDAK membuktikan order ditolak. Rekonsiliasi dulu —
+            # bila posisi sudah ada di bursa (respons error datang setelah order terisi),
+            # anggap execute pertama BERHASIL dan JANGAN kirim order kedua (cegah margin dobel).
             try:
-                retry_preview = client.preview_order(
-                    opp.contract_id, opp.side, leverage, retry_margin, price, tp=tp, sl=sl)
-                if not isinstance(retry_preview, dict) or not retry_preview.get("ok"):
-                    detail = retry_preview.get("risk", {}) if isinstance(retry_preview, dict) else retry_preview
-                    _set_last_open_failure(f"retry min-size preview ditolak: {str(detail)[:120]}")
-                    log.error(f"{opp.base_asset}: retry min-size preview gagal: {detail}")
-                    return None
-                if not retry_preview.get("confirmationToken") or not _preview_has_protective_stop(
-                    retry_preview, opp.side, price, sent_sl=sl
-                ):
-                    _set_last_open_failure("retry preview tanpa stop protektif atau confirmationToken")
-                    log.error(
-                        f"{opp.base_asset}: retry preview tanpa stop protektif atau token "
-                        f"(keys={_summarize_preview_keys(retry_preview)}); dibatalkan"
-                    )
-                    return None
-                if entry_paused():
-                    log.warning("ENTRY_PAUSED: retry entry dibatalkan sebelum execute")
-                    return None
-                result = client.execute(retry_preview["confirmationToken"])
-            except Exception as retry_exc:
-                reconciled = None
-                try:
-                    reconciled = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
-                except ExecuteOutcomeUnknown as unk:
-                    log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL (retry) — {unk}")
-                    raise
-                if reconciled is None:
-                    log.error(f"{opp.base_asset}: retry min-size gagal: {retry_exc}")
-                    return None
+                pre_retry = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
+            except ExecuteOutcomeUnknown as unk:
+                log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL (min-size pre-retry) — {unk}")
+                raise
+            if pre_retry is not None:
                 log.warning(
-                    f"{opp.base_asset}: retry gagal di transport TAPI posisi ADA di bursa — "
-                    "direkonsiliasi sebagai BERHASIL; order TIDAK akan dikirim ulang"
+                    f"{opp.base_asset}: rejection min-size TAPI posisi ADA di bursa — "
+                    "direkonsiliasi sebagai BERHASIL; order retry TIDAK dikirim"
                 )
-                result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
-                applied_margin = float(reconciled.get("margin_quote") or retry_margin)
-            preview = retry_preview
-            if reconciled is None:
-                applied_margin = retry_margin
+                result = {"order": {"order_id": make_position_dedupe_key(pre_retry)}}
+                applied_margin = float(pre_retry.get("margin_quote") or applied_margin)
+            else:
+                cap = max(requested_margin * 1.5, DEFAULT_MARGIN * 1.5)
+                retry_margin = round(applied_margin * 1.10, 2)
+                if retry_margin > cap:
+                    log.error(f"{opp.base_asset}: retry min-size DITOLAK — margin {retry_margin:.2f} "
+                              f"melebihi plafon {cap:.2f}; tidak ada posisi dibuka")
+                    return None
+                if not has_enough_job_time(AUTO_CLOSE_RETRY_BUDGET_MIN):
+                    log.warning(f"{opp.base_asset}: retry min-size dibatalkan — sisa waktu job tidak "
+                                f"cukup untuk memasang TP/SL setelahnya")
+                    return None
+                log.warning(f"{opp.base_asset}: bursa menolak margin {applied_margin:.2f} "
+                            f"(min-size internal), retry SEKALI dengan {retry_margin:.2f}")
+                reconciled = None
+                retry_preview = None
+                try:
+                    retry_preview = client.preview_order(
+                        opp.contract_id, opp.side, leverage, retry_margin, price, tp=tp, sl=sl)
+                    if not isinstance(retry_preview, dict) or not retry_preview.get("ok"):
+                        detail = retry_preview.get("risk", {}) if isinstance(retry_preview, dict) else retry_preview
+                        _set_last_open_failure(f"retry min-size preview ditolak: {str(detail)[:120]}")
+                        log.error(f"{opp.base_asset}: retry min-size preview gagal: {detail}")
+                        return None
+                    if not retry_preview.get("confirmationToken") or not _preview_has_protective_stop(
+                        retry_preview, opp.side, price, sent_sl=sl
+                    ):
+                        _set_last_open_failure("retry preview tanpa stop protektif atau confirmationToken")
+                        log.error(
+                            f"{opp.base_asset}: retry preview tanpa stop protektif atau token "
+                            f"(keys={_summarize_preview_keys(retry_preview)}); dibatalkan"
+                        )
+                        return None
+                    if entry_paused():
+                        log.warning("ENTRY_PAUSED: retry entry dibatalkan sebelum execute")
+                        return None
+                    result = client.execute(retry_preview["confirmationToken"])
+                    preview = retry_preview
+                    applied_margin = retry_margin
+                except Exception as retry_exc:
+                    reconciled = None
+                    try:
+                        reconciled = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
+                    except ExecuteOutcomeUnknown as unk:
+                        log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL (retry) — {unk}")
+                        raise
+                    if reconciled is None:
+                        log.error(f"{opp.base_asset}: retry min-size gagal: {retry_exc}")
+                        return None
+                    log.warning(
+                        f"{opp.base_asset}: retry gagal di transport TAPI posisi ADA di bursa — "
+                        "direkonsiliasi sebagai BERHASIL; order TIDAK akan dikirim ulang"
+                    )
+                    result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
+                    applied_margin = float(reconciled.get("margin_quote") or retry_margin)
+                    # preview retry mungkin belum terbentuk bila preview_order sendiri melempar;
+                    # preview kosong membuat TP/SL dipasang ulang eksplisit di bawah.
+                    preview = retry_preview if isinstance(retry_preview, dict) else {"action": {"request": {}}}
 
     if not result or (
         isinstance(result, dict)
-        and (result.get("ok") is False or "error" in result or result.get("status") == "failed")
+        and (
+            result.get("ok") is False
+            or result.get("error") is not None
+            or str(result.get("status", "")).strip().lower() == "failed"
+        )
     ):
-        _set_last_open_failure(f"execute ditolak bursa ({str(result)[:100]})")
-        log.error(f"{opp.base_asset}: execute(token) mengembalikan kegagalan: {result}")
-        return None
+        # P1-1b: respons ambigu ("error": null, status "failed" non-kanonik, dsb.) bisa
+        # melaporkan posisi yang SUDAH TERISI sebagai gagal. Rekonsiliasi ke bursa dulu;
+        # bila posisi ada, anggap BERHASIL dan JANGAN kirim order ulang.
+        try:
+            reconciled = reconcile_open_after_execute(client, opp.contract_id, baseline_ids)
+        except ExecuteOutcomeUnknown as unk:
+            log.error(f"{opp.base_asset}: OUTCOME TIDAK DIKENAL (hasil execute) — {unk}")
+            raise
+        if reconciled is not None:
+            log.warning(
+                f"{opp.base_asset}: hasil execute ambigu TAPI posisi ADA di bursa — "
+                "direkonsiliasi sebagai BERHASIL; order TIDAK dikirim ulang"
+            )
+            result = {"order": {"order_id": make_position_dedupe_key(reconciled)}}
+        else:
+            _set_last_open_failure(f"execute ditolak bursa ({str(result)[:100]})")
+            log.error(f"{opp.base_asset}: execute(token) mengembalikan kegagalan: {result}")
+            return None
 
     order_id = result.get("order", {}).get("order_id") if isinstance(result, dict) else None
     # Pengukuran slippage entry: respons execute tidak selalu memuat harga fill, jadi
@@ -3176,17 +3237,19 @@ def check_funding_vs_fee_gate(
 def _close_executed_ok(res: Any) -> bool:
     """
     Validasi hasil client.execute() untuk penutupan posisi (P0-2).
-    Return False jika res None, atau dict dengan ok==False, memuat key 'error', atau status=='failed'.
+    Return False jika res None, BUKAN dict, atau dict dengan ok==False, memuat key 'error',
+    atau status=='failed'. Respons non-dict (str/bool/list) dianggap gagal: produksi pernah
+    membuktikan execute() close mengembalikan str (lihat _response_shape), dan menganggapnya
+    sukses memicu phantom close (posisi masih terbuka dicatat tertutup + cooldown).
     """
-    if res is None:
+    if res is None or not isinstance(res, dict):
         return False
-    if isinstance(res, dict):
-        if res.get("ok") is False:
-            return False
-        if "error" in res and res.get("error") is not None:
-            return False
-        if str(res.get("status", "")).strip().lower() == "failed":
-            return False
+    if res.get("ok") is False:
+        return False
+    if "error" in res and res.get("error") is not None:
+        return False
+    if str(res.get("status", "")).strip().lower() == "failed":
+        return False
     return True
 
 
@@ -3467,6 +3530,18 @@ def _execute_validated_close(
     """Eksekusi penutupan posisi dan validasi hasilnya sebelum mencatat close/cooldown."""
     if not (preview and preview.get("ok")):
         return None
+    # DRY_RUN: mode "preview only, no execute" juga berlaku untuk penutupan — jangan pernah
+    # mengeksekusi close nyata, jangan mencatat ke ledger/cooldown saat mode ini aktif.
+    if _dry_run_requested():
+        log.warning(
+            f"🧪 DRY_RUN: close {pos.base_asset} ({reason}) TIDAK dieksekusi (preview only)"
+        )
+        return {
+            "action": "CLOSE_DRY_RUN",
+            "detail": f"{detail or reason} (DRY_RUN, tidak dieksekusi)",
+            "reason": reason,
+            "result": preview,
+        }
     res = client.execute(preview["confirmationToken"])
     if not _close_executed_ok(res):
         res_summary = redact_sensitive_text(str(res))[:200]
@@ -5676,9 +5751,11 @@ def _scan_crypto_engine2_opportunities(
 
         universe_mode = get_crypto_forecast_universe_mode()
         scan_allowed: Optional[set[str]] = None if universe_mode == "all" else target_universe
+        # K1: blacklist memecoin bersifat PERMANEN dan selalu dipotong, bahkan di mode `all`.
+        hard_exclude = {str(x).strip().upper() for x in exclude_assets} | set(MEMECOIN_BLACKLIST)
         ep_crypto = {
             str(c.get("base_asset") or "").strip().upper() for c in contracts
-        } - {str(x).strip().upper() for x in exclude_assets} - (ALLOWED_STOCKS | ALLOWED_COMMODITIES)
+        } - hard_exclude - (ALLOWED_STOCKS | ALLOWED_COMMODITIES)
         ep_crypto.discard("")
         if scan_allowed is not None:
             ep_crypto &= scan_allowed
@@ -5686,7 +5763,7 @@ def _scan_crypto_engine2_opportunities(
         fc_raw = price_forecast.scan_crypto_price_opportunities(
             contracts,
             allowed_assets=scan_allowed,
-            exclude_assets=exclude_assets,
+            exclude_assets=exclude_assets | set(MEMECOIN_BLACKLIST),
             exclude_non_crypto=(ALLOWED_STOCKS | ALLOWED_COMMODITIES),
             min_vol_24h=MIN_VOL_24H,
             max_candidates=scan_cap,
@@ -6309,6 +6386,10 @@ def scan_with_research(
             raw_opps = []
         if position_check_failed:
             raw_opps = []
+        # P1-6: riset on-the-fly di loop eksekusi ikut di-cap (sejajar market_execute 6656-6687)
+        # agar aset di luar top-N tidak diriset ulang tak terbatas per siklus (biaya LLM + latensi).
+        otf_research_calls = 0
+        max_otf_calls = len(raw_opps) if full_research_gear3 else (max_slots * 2)
         for opp_idx, opp in enumerate(raw_opps):
             if active_slot_count >= max_slots:
                 log.info(f"  Slot maksimal tercapai ({active_slot_count}/{max_slots}), hentikan alokasi.")
@@ -6325,13 +6406,19 @@ def scan_with_research(
                 })
                 continue
             is_forecast = getattr(opp, "signal_source", "funding") == "price_forecast"
-            if (asset in RESEARCH_ELIGIBLE or is_forecast) and asset not in researches and (qwen or gemini):
+            if (
+                (asset in RESEARCH_ELIGIBLE or is_forecast)
+                and asset not in researches
+                and (qwen or gemini)
+                and otf_research_calls < max_otf_calls
+            ):
                 if not has_enough_job_time(2.5):
                     log.warning(
                         f"⏳ Sisa waktu job tinggal {get_job_remaining_minutes():.1f} menit; "
                         f"riset OTF {asset} dilewati."
                     )
                 else:
+                    otf_research_calls += 1
                     try:
                         researches[asset] = research_stock(
                             asset,
@@ -8025,7 +8112,17 @@ def cli_account_lock_enter(command: str) -> Optional[str]:
         return None
     prefix = "ci" if (os.getenv("GITHUB_ACTIONS") or "").strip().lower() in {"1", "true"} else "cli"
     holder = f"{prefix}:{command}"
-    ok, why = account_lock.acquire(holder, ttl_sec=1800, wait_sec=300)
+    # P1-7: TTL lock disinkronkan dengan timeout job (JOB_TIMEOUT_MIN, default 20 menit) + margin
+    # 120s. Sebelumnya TTL tetap 1800s sementara timeout-minutes workflow 12-20 menit: job yang
+    # di-kill GitHub tidak sempat release, dan job berikutnya hanya menunggu 300s lalu gagal
+    # "held:..." sampai TTL habis (blackout total). Dengan TTL sebesar durasi job + margin dan
+    # wait_sec yang sama, job berikutnya menunggu sampai lease basi kedaluwarsa, bukan menyerah.
+    try:
+        _job_timeout_min = float(os.getenv("JOB_TIMEOUT_MIN", "20") or "20")
+    except (TypeError, ValueError):
+        _job_timeout_min = 20.0
+    _lock_ttl = min(1800.0, max(600.0, _job_timeout_min * 60.0 + 120.0))
+    ok, why = account_lock.acquire(holder, ttl_sec=_lock_ttl, wait_sec=min(_lock_ttl, 300.0))
     if not ok:
         raise SystemExit(f"🔐 [ACCOUNT-LOCK] {why} — perintah dibatalkan; lock akun tidak diperoleh")
     if why == "disabled":

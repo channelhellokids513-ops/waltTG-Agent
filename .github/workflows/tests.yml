@@ -35,5 +35,8 @@ jobs:
       - name: Run pytest
         run: pytest -q
 
+      - name: Sanitization gate (block leaked secrets / data fingerprints)
+        run: python tools/sanitize_gate.py
+
       - name: Validate workflow YAML syntax
         run: python -c "import yaml, glob; [yaml.safe_load(open(f, encoding='utf-8')) for f in sorted(glob.glob('.github/workflows/*.yml'))]; print('YAML OK')"

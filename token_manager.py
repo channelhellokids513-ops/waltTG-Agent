@@ -13,6 +13,8 @@ import base64
 import logging
 import threading
 from pathlib import Path
+from typing import Optional
+
 import httpx
 
 from notifier import md_escape
@@ -38,6 +40,14 @@ def require_persistable_refresh() -> None:
     pat = (os.environ.get("GH_PAT") or "").strip()
     repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
     if pat and repo:
+        if pat.lower() in {"dummy", "xxx", "changeme", "placeholder", "put-your-token-here"}:
+            # K6: PAT placeholder dianggap belum dikonfigurasi — kalau dibiarkan, refresh
+            # membakar token single-use lalu auto-sync gagal (alert saja, tanpa recovery).
+            raise RuntimeError(
+                f"Menolak refresh OAuth SEBELUM memanggil Walt: GH_PAT masih placeholder "
+                f"({pat!r}). Isi GH_PAT dengan PAT nyata ber-scope Secrets+Variables read/write, "
+                "atau set WALT_TOKEN_SYNC=off untuk langkah read-only."
+            )
         return
     in_ci = os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
     has_local_env = env_file_path().exists()
@@ -82,6 +92,47 @@ def allow_refresh() -> None:
             "menyimpan hasilnya, yang membuat kredensial mati. Jalankan dengan "
             f"{TOKEN_SYNC_ENV}=on (tulis-balik secret) atau hindungi panggilan yang butuh token."
         )
+
+
+def _probe_github_write_access() -> Optional[str]:
+    """K6: pre-flight CI — pastikan GH_PAT benar-benar bisa menulis sebelum membakar token.
+    Return None = lanjut; str = alasan menolak. Risetnya: kegagalan jaringan/non-403 BUKAN
+    bukti PAT salah, jadi tidak menolak — hanya log warning. 403 nyata = tolak refresh
+    SEBELUM token single-use terbakar.
+    """
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() != "true":
+        return None
+    if (os.environ.get("WALT_PAT_PROBE", "on").strip().lower() in ("off", "0", "false", "no")):
+        return None
+    pat = (os.environ.get("GH_PAT") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not pat or not repo:
+        return None  # ditangani require_persistable_refresh
+    headers = {
+        "Authorization": f"Bearer {pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        r = httpx.get(
+            f"https://api.github.com/repos/{repo}/actions/secrets/public-key",
+            headers=headers, timeout=8.0,
+        )
+        if r.status_code == 403:
+            return "GH_PAT tidak diizinkan menulis Secrets (HTTP 403 pada actions/secrets/public-key)"
+        if r.status_code != 200:
+            log.warning(f"TokenManager: probe izin PAT (secrets) HTTP {r.status_code} - dilanjutkan")
+        r2 = httpx.get(
+            f"https://api.github.com/repos/{repo}/actions/variables",
+            headers=headers, timeout=8.0,
+        )
+        if r2.status_code == 403:
+            return "GH_PAT tidak diizinkan menulis Variables (HTTP 403 pada actions/variables)"
+        if r2.status_code != 200:
+            log.warning(f"TokenManager: probe izin PAT (variables) HTTP {r2.status_code} - dilanjutkan")
+    except Exception as exc:
+        log.warning(f"TokenManager: probe izin PAT gagal ({type(exc).__name__}) - dilanjutkan")
+    return None
 
 
 def _redact_oauth_snippet(text: str, limit: int = 200) -> str:
@@ -261,11 +312,22 @@ class TokenManager:
         # Guard ini DIEKSEKUSI SEBELUM httpx.post - kegagalan terjadi di sisi kita, bukan
         # setelah token di server Walt terbakar.
         require_persistable_refresh()
+        # K6: verifikasi izin tulis PAT SEBELUM token single-use terbakar (CI only; 403
+        # nyata = tolak, jaringan/non-403 = log warning lalu lanjut).
+        probe_deny = _probe_github_write_access()
+        if probe_deny:
+            raise RuntimeError(
+                f"Menolak refresh OAuth SEBELUM memanggil Walt: {probe_deny}. " +
+                "Refresh akan membakar refresh token single-use tanpa bisa menyimpan gantinya. " +
+                "Perbaiki scope GH_PAT (Secrets + Variables read/write) di repo " +
+                "Settings -> Secrets and variables -> Actions, lalu ulangi run."
+            )
         body = {
             "grant_type": "refresh_token",
             "refresh_token": self.refresh_token,
             "client_id": self.client_id,
         }
+
         try:
             r = httpx.post(TOKEN_URL, data=body, timeout=30.0)
             r.raise_for_status()

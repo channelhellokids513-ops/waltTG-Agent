@@ -32,6 +32,7 @@ Environment Variables:
 import os
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -944,10 +945,18 @@ def _extract_voter_params(raw: dict, voter_id: str) -> dict[str, Any]:
         "P7_historical_pattern": (-1.0, 1.0, 0.0),
     }
 
+    malformed = 0
     for param_name, (min_v, max_v, def_v) in param_ranges.items():
         p_obj = raw.get(param_name, {})
+        if isinstance(p_obj, (int, float)) and not isinstance(p_obj, bool):
+            # K4: bentuk flatten (nilai angka langsung) — skor valid, bukan suara netral.
+            p_obj = {"score": float(p_obj), "reasoning": "", "metadata": {}}
         if not isinstance(p_obj, dict):
+            malformed += 1
             p_obj = {"score": def_v, "reasoning": str(p_obj), "metadata": {}}
+        elif not isinstance(p_obj.get("score"), (int, float)) or isinstance(p_obj.get("score"), bool):
+            # Skema "objek tapi skor hilang/bukan angka" = parse gagal, bukan analisis netral.
+            malformed += 1
         score = _normalize_score(p_obj.get("score"), def_v, min_v, max_v)
         reasoning = str(p_obj.get("reasoning", "")).strip()
         metadata = p_obj.get("metadata", {})
@@ -958,6 +967,16 @@ def _extract_voter_params(raw: dict, voter_id: str) -> dict[str, Any]:
             "reasoning": reasoning,
             "metadata": metadata,
         }
+
+    # K4: mayoritas parameter bukan skema valid -> suara ini BUKAN analisis netral; tolak
+    # selurhun suara agar tidak ikut konsensus (netral hantu). Pemanggil mencatat None ke
+    # voter_failures dan swarm tidak memakai suara ini untuk menghitung konsensus.
+    if malformed >= 5:
+        log.warning(
+            f"Voter {voter_id}: skema JSON tidak valid ({malformed}/7 param tidak bertata skema) " +
+            "- suara ditolak, tidak dihitung sebagai netral"
+        )
+        return None
 
     return extracted
 
@@ -1345,7 +1364,7 @@ def run_meta_aggregator(
                         return agg_res
                     last_error = f"respons {candidate} tidak lengkap: {sorted(agg_res)[:6] if isinstance(agg_res, dict) else type(agg_res).__name__}"
                     log.warning(f"Meta-Aggregator DashScope {candidate} untuk {ticker}: {last_error}")
-                    break
+                    continue  # L5: respons tidak lengkap = coba kandidat berikutnya di rantai
 
             # 2. Cadangan: ClassAI Aggregator (`claude-opus-5.5` -> `gpt-6.1-sol`) bila belum dicoba di awal
             if not prefer_classai and gemini is not None:
@@ -1440,10 +1459,11 @@ def run_meta_aggregator(
         key=lambda kv: abs(per_param_final.get(kv[0], {}).get("final_score", 0.0)) * kv[1]
     )[0]
 
+    # K2: justifikasi fallback jujur — ini aritmetika deterministik, bukan penalaran LLM.
     justification = (
-        f"Sintesis Swarm AI 4-Voter menghasilkan skor akhir {final_score:+.2f} "
-        f"dengan tingkat konsensus '{overall_consensus}' dan vendor alignment '{vendor_alignment}'. "
-        f"Parameter paling dominan adalah {influential}."
+        f"Sintesis DETERMINISTIK rule-based (aggregator AI gagal): skor akhir {final_score:+.2f} "
+        f"dengan konsensus '{overall_consensus}' (vendor alignment '{vendor_alignment}'). "
+        f"Parameter paling dominan: {influential}. BUKAN output model LLM."
     )
 
     return {
@@ -1453,6 +1473,9 @@ def run_meta_aggregator(
         "overall_consensus_level": overall_consensus,
         "vendor_alignment": vendor_alignment,
         "most_influential_parameter": influential,
+        # K2: tandai hasil fallback secara eksplisit — konsumen (engine, training_data)
+        # tidak boleh mengira sintesis deterministik ini sebagai penalaran LLM.
+        "aggregator_model": "rule-based",
         "justification": justification,
         "disagreement_summary": [
             f"{p}: level konsensus {d['consensus_level']}"
@@ -1911,6 +1934,27 @@ def research_stock(
     justification = str(agg_result.get("justification", "")).strip()
     disagreements = agg_result.get("disagreement_summary", [])
 
+    # K5: output aggregator (LLM atau rule-based) tidak boleh dipercaya mentah — clamp ke
+    # rentang skema dan validasi enumerasi supaya gerbang risiko (P5>=0.70, P6>=0.85,
+    # SPLIT-HALF) tidak bisa dilewati oleh nilai di luar rentang atau label aneh.
+    if math.isnan(overall_conf) or math.isinf(overall_conf):
+        overall_conf = 0.5
+    overall_conf = round(max(0.0, min(1.0, overall_conf)), 4)
+    if consensus_level not in ("UNANIMOUS", "STRONG", "MIXED", "SPLIT", "SINGLE_MODEL", "NONE", "NO_DATA", "CONFLICT"):
+        log.warning(f"Aggregator {ticker}: overall_consensus_level tak dikenal {consensus_level!r} - dipakai MIXED")
+        consensus_level = "MIXED"
+    if vendor_align not in ("both_agree", "qwen_dominant", "gemini_dominant", "split"):
+        log.warning(f"Aggregator {ticker}: vendor_alignment tak dikenal {vendor_align!r} - dipakai split")
+        vendor_align = "split"
+    # K3: kuorum voter — variance 0 dengan 1-2 suara BUKAN bukti konsensus penuh.
+    # Turunkan ke MIXED sehingga engine memberi HALF, bukan GO ukuran penuh.
+    if voters_count < 3 and consensus_level in ("UNANIMOUS", "STRONG"):
+        log.warning(
+            f"Swarm {ticker}: hanya {voters_count}/{len(tasks)} voter hidup — konsensus "
+            f"{consensus_level} diturunkan ke MIXED (proteksi HALF)"
+        )
+        consensus_level = "MIXED"
+
     # Klasifikasi arah sentimen dari final_score
     if final_score > 0.15:
         sentiment: Literal["bullish", "bearish", "neutral", "unknown"] = "bullish"
@@ -1934,11 +1978,25 @@ def research_stock(
     q_sent = "bullish" if qwen_scores and sum(qwen_scores)/len(qwen_scores) > 0.15 else ("bearish" if qwen_scores and sum(qwen_scores)/len(qwen_scores) < -0.15 else "neutral") if qwen_scores else None
     g_sent = "bullish" if gemini_scores and sum(gemini_scores)/len(gemini_scores) > 0.15 else ("bearish" if gemini_scores and sum(gemini_scores)/len(gemini_scores) < -0.15 else "neutral") if gemini_scores else None
 
-    # Ringkasan P1-P7 final scores untuk kemudahan akses bot
+    # Ringkasan P1-P7 final scores untuk kemudahan akses bot — K5: clamp tiap skor ke
+    # rentang skemanya (P1/P4/P7 [-1,1]; P2/P3/P5/P6 [0,1]) agar gerbang risiko tidak dibobol.
+    _p_range = {
+        "P1_sentiment_polarity": (-1.0, 1.0),
+        "P2_signal_strength": (0.0, 1.0),
+        "P3_source_credibility": (0.0, 1.0),
+        "P4_momentum_direction": (-1.0, 1.0),
+        "P5_risk_catalysts": (0.0, 1.0),
+        "P6_contrarian_check": (0.0, 1.0),
+        "P7_historical_pattern": (-1.0, 1.0),
+    }
     p1_to_p7 = {}
     for p in PARAM_WEIGHTS.keys():
         p_data = agg_result.get("per_parameter_final", {}).get(p, {})
-        p1_to_p7[p] = float(p_data.get("final_score", pre_analysis.get(p, {}).get("avg", 0.0)))
+        raw_v = float(p_data.get("final_score", pre_analysis.get(p, {}).get("avg", 0.0)))
+        if math.isnan(raw_v) or math.isinf(raw_v):
+            raw_v = 0.0
+        lo, hi = _p_range.get(p, (-1.0, 1.0))
+        p1_to_p7[p] = round(max(lo, min(hi, raw_v)), 4)
 
     secondary_voter = (
         voter_verdicts.get("V3_gemini_flash")
