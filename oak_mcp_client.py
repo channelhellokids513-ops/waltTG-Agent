@@ -128,7 +128,21 @@ def extract_earnings_days_from_oak_calendar(
 _GLOBAL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _ASSET_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _SLUG_CACHE: dict[str, str] = dict(_CRYPTO_TICKER_TO_OAK_ID)
-_CACHE_TTL_SEC = 900.0  # 15 menit
+_CACHE_TTL_SEC = 900.0  # 15 menit untuk hasil sukses
+# O1: hasil failure (semua tool OAK gagal) TIDAK boleh membeku 15 menit — saat itu riset
+# berjalan tanpa konteks OAK tanpa sadar. Failure hanya di-cache 90 detik agar ada retry
+# cepat, plus alert Telegram saat transisi ok -> gagal beruntun.
+_CACHE_TTL_FAILURE_SEC = 90.0
+_FAIL_STREAK_ALERT_MIN = 2
+_FAIL_ALERT_MIN_INTERVAL_SEC = 1800.0  # maksimal 1 alert per 30 menit per sumber
+
+# O2: nama variabel mirror hasil rotasi refresh-token OAK yang bisa dibaca antar-job
+# (pola sama dengan token_manager.ROTATION_MIRROR_VAR = "WALT_REFRESH_TOKEN_LATEST").
+OAK_ROTATION_MIRROR_VAR = "OAK_MCP_REFRESH_TOKEN_LATEST"
+
+# Pelacak kegagalan per sumber untuk alert "ok -> gagal beruntun" (O1) & refresh (O2).
+_OAK_FAIL_TRACK: dict[str, dict[str, Any]] = {}
+_OAK_REFRESH_FAIL_TRACK: dict[str, Any] = {"streak": 0, "ever_ok": False}
 
 
 def is_oak_mcp_enabled() -> bool:
@@ -163,28 +177,46 @@ def reset_oak_cache() -> None:
     _ASSET_CACHE.clear()
     _SLUG_CACHE.clear()
     _SLUG_CACHE.update(_CRYPTO_TICKER_TO_OAK_ID)
+    _OAK_FAIL_TRACK.clear()
+    _OAK_REFRESH_FAIL_TRACK.update({"streak": 0, "ever_ok": False})
     _SHARED_CLIENT = None
 
 
 def _parse_mcp_http_body(content_type: str, text: str) -> dict[str, Any]:
-    """Parse respons MCP Streamable HTTP (JSON langsung atau SSE `data: ...`)."""
+    """Parse respons MCP Streamable HTTP (JSON langsung atau SSE `data: ...`).
+
+    O4: SSE memperbolehkan satu event terpecah menjadi beberapa baris `data:` (payload
+    digabung dengan newline). Sebelumnya hanya objek `data:` utuh terakhir yang disimpan,
+    sehingga event JSON yang terpecah baris ikut terlewat dan panggilan tool gagal.
+    Sekarang semua baris `data:` per event diakumulasi dulu (batas event = baris kosong
+    atau akhir stream), lalu payload utuh itu yang di-parse.
+    """
     raw = (text or "").strip()
     if not raw:
         return {}
     if "text/event-stream" in (content_type or "").lower() or raw.startswith("event:") or raw.startswith("data:"):
-        last_obj: dict[str, Any] = {}
+        payloads: list[str] = []
+        buf: list[str] = []
         for line in raw.splitlines():
             s = line.strip()
             if s.startswith("data:"):
-                payload_str = s[5:].strip()
-                if not payload_str or payload_str == "[DONE]":
-                    continue
-                try:
-                    parsed = json.loads(payload_str)
-                    if isinstance(parsed, dict):
-                        last_obj = parsed
-                except json.JSONDecodeError:
-                    continue
+                buf.append(s[5:].strip())
+                continue
+            if not s and buf:  # baris kosong = batas satu event SSE
+                payloads.append("\n".join(buf))
+                buf = []
+        if buf:
+            payloads.append("\n".join(buf))
+        last_obj: dict[str, Any] = {}
+        for payload_str in payloads:
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(payload_str)
+                if isinstance(parsed, dict):
+                    last_obj = parsed
+            except json.JSONDecodeError:
+                continue
         if last_obj:
             return last_obj
     return json.loads(raw)
@@ -212,25 +244,125 @@ def _extract_tool_text(result_obj: Any) -> str:
     return json.dumps(result_obj, ensure_ascii=False)
 
 
+def _notify_telegram_safe(msg: str) -> None:
+    """Kirim alert Telegram tanpa pernah mematikan pemanggil (pola token_manager._notify_telegram_safe)."""
+    try:
+        import notifier
+        notifier.send_telegram(msg)
+    except Exception as err:
+        log.warning(f"oak_mcp._notify_telegram_safe gagal ({type(err).__name__}): {err}")
+
+
+def _classify_oak_error(exc: Exception) -> str:
+    """Kategorikan sebab kegagalan untuk log yang bisa dibedakan (O1c): invalid_grant vs HTTP vs lainnya."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+        status = resp.status_code if resp is not None else None
+        body = (resp.text or "") if resp is not None else ""
+        if status == 400 and "invalid_grant" in body.lower():
+            return "oauth_invalid_grant"
+        if status:
+            return f"http_{status}"
+        return "http_error"
+    if isinstance(exc, httpx.RequestError):
+        return f"net_{type(exc).__name__}"
+    return type(exc).__name__
+
+
+def _note_oak_success(key: str) -> None:
+    """Sumber riset OAK sehat lagi: reset streak kegagalan."""
+    tr = _OAK_FAIL_TRACK.setdefault(key, {"streak": 0, "ever_ok": False})
+    tr["streak"] = 0
+    tr["ever_ok"] = True
+
+
+def _note_oak_failure(key: str, reason: str, suppress_alert: bool = False) -> None:
+    """Catat satu kegagalan sumber riset; alert Telegram saat transisi ok -> gagal beruntun (O1b)."""
+    tr = _OAK_FAIL_TRACK.setdefault(key, {"streak": 0, "ever_ok": False})
+    tr["streak"] = tr.get("streak", 0) + 1
+    if suppress_alert or not tr.get("ever_ok"):
+        return
+    if tr["streak"] >= _FAIL_STREAK_ALERT_MIN:
+        now = time.time()
+        if now - tr.get("last_alert_at", 0.0) >= _FAIL_ALERT_MIN_INTERVAL_SEC:
+            tr["last_alert_at"] = now
+            _notify_telegram_safe(
+                f"*ALERT OAK MCP OFFLINE*: sumber riset OAK gagal beruntun "
+                f"({tr['streak']}x) padahal sebelumnya OK — bot berjalan tanpa data OAK. "
+                f"Alasan terakhir: {reason} (retry otomatis setiap ~{int(_CACHE_TTL_FAILURE_SEC)}s)."
+            )
+
+
+def _note_refresh_success() -> None:
+    """Refresh token OAK sukses: reset streak kegagalan refresh."""
+    _OAK_REFRESH_FAIL_TRACK.update({"streak": 0, "ever_ok": True})
+
+
+def _note_refresh_failure(reason: str) -> None:
+    """Catat kegagalan refresh token OAK; alert saat gagal beruntun setidaknya 2x berturut-turut (O2c)."""
+    t = _OAK_REFRESH_FAIL_TRACK
+    t["streak"] = t.get("streak", 0) + 1
+    if t.get("ever_ok") and t["streak"] >= _FAIL_STREAK_ALERT_MIN:
+        _notify_telegram_safe(
+            f"*ALERT OAK REFRESH*: refresh token OAK ditolak beruntun "
+            f"({t['streak']}x, {reason}). Kemungkinan race antar-proses atau kredensial habis; "
+            "bot riset tanpa konteks OAK sampai pulih."
+        )
+
+
+def _cache_get(cache: dict[str, tuple[float, dict[str, Any]]], key: str, now: float) -> Optional[dict[str, Any]]:
+    """Baca cache dengan TTL berbeda: 15 menit untuk sukses, hanya 90 detik untuk failure (O1a)."""
+    cached = cache.get(key)
+    if not cached:
+        return None
+    ts, val = cached
+    ttl = _CACHE_TTL_FAILURE_SEC if not val.get("available") else _CACHE_TTL_SEC
+    if (now - ts) < ttl:
+        return dict(val)
+    return None
+
+
 def _persist_oak_refresh_token(new_refresh_token: str) -> bool:
     """
     Simpan `OAK_MCP_REFRESH_TOKEN` yang baru di-rotate oleh OAK OAuth:
-      1. Update `.env` lokal bila ada dan bukan di runner GitHub Actions.
-      2. Update GitHub Repository Secret `OAK_MCP_REFRESH_TOKEN` bila `GH_PAT` & `GITHUB_REPOSITORY` ada.
+      1. CERMINKAN ke repository Variable `OAK_MCP_REFRESH_TOKEN_LATEST` dulu (bisa dibaca
+         kembali job lain yang mengantre; pola token_manager.publish_rotation_mirror).
+      2. Update `.env` lokal bila ada dan bukan di runner GitHub Actions.
+      3. Update GitHub Repository Secret `OAK_MCP_REFRESH_TOKEN` bila `GH_PAT` & `GITHUB_REPOSITORY` ada.
+
+    O5: penggantian di `.env` memakai lambda (re.sub), BUKAN replacement string langsung —
+    token yang mengandung grup-backreference (mis. `\\1` atau \\g<nama>) bisa mengubah
+    makna replacernya dan merusak file.
     """
     persisted = False
     try:
         import token_manager
 
+        pat = os.environ.get("GH_PAT", "").strip()
+        repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+
+        # 1. Mirror dulu ke Variable yang bisa dibaca lintas-job (O2a).
+        if pat and repo:
+            if publish_oak_rotation_mirror(repo, new_refresh_token, pat):
+                log.info(f"OAK refresh token dicerminkan ke repository variable {OAK_ROTATION_MIRROR_VAR}.")
+                persisted = True
+            else:
+                log.warning(
+                    f"Gagal cerminkan {OAK_ROTATION_MIRROR_VAR}; job yang mengantre bisa "
+                    "menerima invalid_grant sampai secret ter-update."
+                )
+
+        # 2. Update .env lokal (jangan pernah memakai re.sub dengan replacement langsung).
         in_ci = os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
         env_path = token_manager.env_file_path()
         if not in_ci and env_path.exists():
             raw = env_path.read_text(encoding="utf-8")
             if re.search(r"(?m)^OAK_MCP_REFRESH_TOKEN=", raw):
                 upd = re.sub(
-                    r"(?m)^OAK_MCP_REFRESH_TOKEN=.*$",
-                    f"OAK_MCP_REFRESH_TOKEN={new_refresh_token}",
+                    r"^OAK_MCP_REFRESH_TOKEN=.*",
+                    lambda _m: f"OAK_MCP_REFRESH_TOKEN={new_refresh_token}",
                     raw,
+                    flags=re.M,
                 )
             else:
                 sep = "" if raw.endswith("\n") else "\n"
@@ -239,16 +371,91 @@ def _persist_oak_refresh_token(new_refresh_token: str) -> bool:
             persisted = True
             log.info("OAK_MCP_REFRESH_TOKEN ter-rotate dan diperbarui di .env lokal.")
 
-        pat = os.environ.get("GH_PAT", "").strip()
-        repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        # 3. Auto-update GitHub Secret (sumber otoritatif untuk job yang start belakangan).
         if pat and repo:
             ok = token_manager.update_github_secret(repo, "OAK_MCP_REFRESH_TOKEN", new_refresh_token, pat)
             if ok:
                 persisted = True
                 log.info("OAK_MCP_REFRESH_TOKEN ter-rotate dan disinkronkan ke GitHub Secrets.")
+            else:
+                _notify_telegram_safe(
+                    "*ALERT OAK TOKEN ROTATION*: refresh token OAK telah di-rotate tetapi "
+                    "auto-update GitHub Secret gagal; perbarui secret manual bila perlu."
+                )
     except Exception as exc:
         log.warning(f"Persist OAK_MCP_REFRESH_TOKEN gagal: {exc}")
     return persisted
+
+
+def _oak_var_headers(pat: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "walt-trading-bot",
+    }
+
+
+def publish_oak_rotation_mirror(repo: str, refresh_token: str, pat: str) -> bool:
+    """Cerminkan refresh token OAK hasil rotasi ke repository VARIABLE (pola token_manager.publish_rotation_mirror).
+
+    Variable DAPAT dibaca kembali via API (beda dengan Secret yang dibekukan saat job start),
+    sehingga job berikutnya bisa mewarisi token segar dan terhindar dari invalid_grant.
+    Return False bila gagal — pemanggil tidak boleh menganggap token terbagi dengan aman.
+    """
+    if not (repo and pat and refresh_token):
+        return False
+    try:
+        payload = {"name": OAK_ROTATION_MIRROR_VAR, "value": refresh_token}
+        r = httpx.patch(
+            f"https://api.github.com/repos/{repo}/actions/variables/{OAK_ROTATION_MIRROR_VAR}",
+            headers=_oak_var_headers(pat), json=payload, timeout=15.0,
+        )
+        if r.status_code in (200, 204):
+            return True
+        if r.status_code == 404:
+            r = httpx.post(
+                f"https://api.github.com/repos/{repo}/actions/variables",
+                headers=_oak_var_headers(pat), json=payload, timeout=15.0,
+            )
+            if r.status_code in (200, 201):
+                return True
+            if r.status_code in (422, 409):  # balapan dua job membuat variabel yang sama
+                r = httpx.patch(
+                    f"https://api.github.com/repos/{repo}/actions/variables/{OAK_ROTATION_MIRROR_VAR}",
+                    headers=_oak_var_headers(pat), json=payload, timeout=15.0,
+                )
+                if r.status_code in (200, 204):
+                    return True
+                log.warning(f"publish_oak_rotation_mirror: patch-after-409 HTTP {r.status_code}")
+                return False
+            log.warning(f"publish_oak_rotation_mirror: create HTTP {r.status_code}")
+            return False
+        log.warning(f"publish_oak_rotation_mirror: HTTP {r.status_code}")
+        return False
+    except Exception as exc:
+        log.warning(f"publish_oak_rotation_mirror gagal ({type(exc).__name__}): {str(exc)[:120]}")
+        return False
+
+
+def read_oak_rotation_mirror() -> Optional[str]:
+    """Baca token hasil rotasi terakhir dari Variable `OAK_MCP_REFRESH_TOKEN_LATEST`. None bila tak tersedia."""
+    pat = (os.environ.get("GH_PAT") or os.environ.get("GH_PATH")
+           or os.environ.get("GITHUB_PAT") or os.environ.get("PAT") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not (pat and repo):
+        return None
+    try:
+        r = httpx.get(
+            f"https://api.github.com/repos/{repo}/actions/variables/{OAK_ROTATION_MIRROR_VAR}",
+            headers=_oak_var_headers(pat), timeout=15.0,
+        )
+        if r.status_code != 200:
+            return None
+        value = (r.json() or {}).get("value") or ""
+        return value.strip() or None
+    except Exception:
+        return None
 
 
 class OakMCPClient:
@@ -271,26 +478,28 @@ class OakMCPClient:
         self._initialized: bool = False
         self._req_id: int = 0
         self._lock = threading.RLock()
+        # O3: mode OAK_MCP_ACCESS_TOKEN-only (tanpa refresh_token) — alert 401 hanya SEKALI,
+        # bukan setiap panggilan. Direset saat satu panggilan berhasil.
+        self._access_401_alerted: bool = False
         self.client = httpx.Client(timeout=timeout)
 
     def _next_id(self) -> int:
         self._req_id += 1
         return self._req_id
 
-    def refresh_access_token(self) -> str:
-        """Tukar `OAK_MCP_REFRESH_TOKEN` menjadi access_token baru via OAuth 2.1 token endpoint."""
-        if not (self.client_id and self.refresh_token):
-            raise RuntimeError("OAK_MCP_CLIENT_ID dan OAK_MCP_REFRESH_TOKEN belum di-set.")
-        r = self.client.post(
+    def _post_token(self, refresh_token: str) -> httpx.Response:
+        return self.client.post(
             OAK_TOKEN_URL,
             data={
                 "grant_type": "refresh_token",
                 "client_id": self.client_id,
-                "refresh_token": self.refresh_token,
+                "refresh_token": refresh_token,
             },
             headers={"Accept": "application/json", "User-Agent": "WaltBot/1.0"},
         )
-        r.raise_for_status()
+
+    def _apply_token_response(self, r: httpx.Response) -> str:
+        """Parse respons OAuth sukses, simpan access_token & rotasi refresh_token."""
         data = r.json()
         tok = str(data.get("access_token") or "").strip()
         if not tok:
@@ -303,7 +512,49 @@ class OakMCPClient:
             self.refresh_token = new_rt
             os.environ["OAK_MCP_REFRESH_TOKEN"] = new_rt
             _persist_oak_refresh_token(new_rt)
+        _note_refresh_success()
         return self.access_token
+
+    def refresh_access_token(self) -> str:
+        """Tukar `OAK_MCP_REFRESH_TOKEN` menjadi access_token baru via OAuth 2.1 token endpoint.
+
+        O2: refresh token OAK bersifat single-use, dan dua proses bisa menukar token yang sama
+        -> yang kalah menerima invalid_grant. Saat itu token dari Variable mirror
+        `OAK_MCP_REFRESH_TOKEN_LATEST` dicoba SATU KALI (tidak pernah retry tanpa batas),
+        lalu alert Telegram bila kegagalan refresh beruntun.
+        """
+        if not (self.client_id and self.refresh_token):
+            raise RuntimeError("OAK_MCP_CLIENT_ID dan OAK_MCP_REFRESH_TOKEN belum di-set.")
+        try:
+            r = self._post_token(self.refresh_token)
+            r.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            reason = _classify_oak_error(exc)
+            if reason == "oauth_invalid_grant":
+                fallback = read_oak_rotation_mirror()
+                if fallback and fallback != self.refresh_token:
+                    log.warning(
+                        f"OAK OAuth invalid_grant: token env basi, mencoba token dari "
+                        f"{OAK_ROTATION_MIRROR_VAR} satu kali saja."
+                    )
+                    self.refresh_token = fallback
+                    os.environ["OAK_MCP_REFRESH_TOKEN"] = fallback
+                    try:
+                        r = self._post_token(fallback)
+                        r.raise_for_status()
+                    except httpx.HTTPStatusError as exc2:
+                        _note_refresh_failure(_classify_oak_error(exc2))
+                        log.error(f"OAK OAuth refresh (mirror) gagal: {_classify_oak_error(exc2)}")
+                        raise
+                else:
+                    _note_refresh_failure(reason)
+                    log.error("OAK OAuth invalid_grant dan tidak ada token mirror berbeda yang bisa dipakai.")
+                    raise
+            else:
+                _note_refresh_failure(reason)
+                log.error(f"OAK OAuth refresh gagal [{reason}]")
+                raise
+        return self._apply_token_response(r)
 
     def _ensure_token(self) -> str:
         if self.access_token and (self.token_expires_at == 0.0 or time.time() < self.token_expires_at):
@@ -334,12 +585,32 @@ class OakMCPClient:
                 payload["params"] = params
 
             r = self.client.post(self.mcp_url, json=payload, headers=self._headers())
-            # Retry 1x jika access_token kadaluarsa (401) dan refresh_token tersedia
+            if r.status_code != 401:
+                # Satu panggilan sukses => segarkan state alert 401 (mode access-token-only).
+                self._access_401_alerted = False
+            # Retry 1x jika access_token kadaluarsa (401) dan refresh_token tersedia (O2)
             if r.status_code == 401 and self.client_id and self.refresh_token:
                 log.info("OAK MCP access_token kadaluarsa (401) -> refresh token & coba ulang...")
                 self.refresh_access_token()
                 self.session_id = None
                 r = self.client.post(self.mcp_url, json=payload, headers=self._headers())
+            elif r.status_code == 401:
+                # O3: mode OAK_MCP_ACCESS_TOKEN-only (tanpa refresh_token) — diagnosis jelas
+                # + alert SEKALI saja, tanpa loop retry yang menggoreng log tiap siklus.
+                if not self._access_401_alerted:
+                    self._access_401_alerted = True
+                    log.error(
+                        "OAK MCP HTTP 401: OAK_MCP_ACCESS_TOKEN kedaluwarsa/dicabut dan tidak "
+                        "ada OAK_MCP_REFRESH_TOKEN untuk recovery. Perbarui OAK_MCP_ACCESS_TOKEN "
+                        "atau set OAK_MCP_CLIENT_ID + OAK_MCP_REFRESH_TOKEN (refresh otomatis)."
+                    )
+                    _notify_telegram_safe(
+                        "*ALERT OAK MCP 401*: access_token OAK kedaluwarsa tanpa refresh_token "
+                        "untuk recovery — riset OAK mati sampai token diperbarui."
+                    )
+                raise RuntimeError(
+                    "OAK MCP HTTP 401 tanpa refresh_token: tidak ada recovery otomatis (lihat log)."
+                )
 
             if r.status_code == 202 and is_notification:
                 return {}
@@ -537,9 +808,9 @@ def _summarize_asset_json(raw_text: str, asset_type: str) -> str:
 def fetch_oak_global_brief(client: Optional[OakMCPClient] = None) -> dict[str, Any]:
     """Ambil ringkasan pasar global, kalender 7 hari (earnings/macro/unlocks), & berita utama 1x per 15 menit."""
     now = time.time()
-    cached = _GLOBAL_CACHE.get("global")
-    if cached and (now - cached[0]) < _CACHE_TTL_SEC:
-        return dict(cached[1])
+    cached = _cache_get(_GLOBAL_CACHE, "global", now)
+    if cached is not None:
+        return cached
 
     cli = client or get_oak_client()
     if cli is None:
@@ -563,7 +834,7 @@ def fetch_oak_global_brief(client: Optional[OakMCPClient] = None) -> dict[str, A
         out["available"] = True
     except Exception as exc:
         out["errors"].append(f"get_market_overview:{type(exc).__name__}")
-        log.warning(f"OAK MCP get_market_overview gagal: {exc}")
+        log.warning(f"OAK MCP get_market_overview gagal [{_classify_oak_error(exc)}]: {exc}")
 
     try:
         cal_raw = cli.call_tool("get_calendar", {"from": today, "to": next7})
@@ -572,7 +843,7 @@ def fetch_oak_global_brief(client: Optional[OakMCPClient] = None) -> dict[str, A
         out["available"] = True
     except Exception as exc:
         out["errors"].append(f"get_calendar:{type(exc).__name__}")
-        log.warning(f"OAK MCP get_calendar gagal: {exc}")
+        log.warning(f"OAK MCP get_calendar gagal [{_classify_oak_error(exc)}]: {exc}")
 
     try:
         news_raw = cli.call_tool("get_news", {"locale": "en", "limit": 15})
@@ -581,7 +852,7 @@ def fetch_oak_global_brief(client: Optional[OakMCPClient] = None) -> dict[str, A
             out["available"] = True
     except Exception as exc:
         out["errors"].append(f"get_news:{type(exc).__name__}")
-        log.warning(f"OAK MCP get_news gagal: {exc}")
+        log.warning(f"OAK MCP get_news gagal [{_classify_oak_error(exc)}]: {exc}")
 
     if is_oak_mcp_premium():
         try:
@@ -593,6 +864,12 @@ def fetch_oak_global_brief(client: Optional[OakMCPClient] = None) -> dict[str, A
     if not out["available"]:
         out["reason"] = "all_tools_failed"
 
+    # O1a: hasil failure hanya di-cache TTL pendek (90s) lewat _cache_get; O1b: catat streak
+    # kegagalan + alert Telegram saat transisi ok -> gagal beruntun.
+    if out.get("available"):
+        _note_oak_success("global")
+    else:
+        _note_oak_failure("global", str(out.get("reason", "all_tools_failed")))
     _GLOBAL_CACHE["global"] = (now, dict(out))
     return out
 
@@ -615,9 +892,9 @@ def fetch_oak_market_context(
         return {"available": False, "reason": "empty_ticker", "headlines": []}
 
     now = time.time()
-    cached = _ASSET_CACHE.get(sym)
-    if cached and (now - cached[0]) < _CACHE_TTL_SEC:
-        return dict(cached[1])
+    cached = _cache_get(_ASSET_CACHE, sym, now)
+    if cached is not None:
+        return cached
 
     cli = client or get_oak_client()
     if cli is None:
@@ -686,9 +963,21 @@ def fetch_oak_market_context(
             out["available"] = True
         except Exception as exc:
             out["errors"].append(f"get_hyperliquid_smart_money:{type(exc).__name__}")
+            log.warning(f"OAK MCP get_hyperliquid_smart_money gagal [{_classify_oak_error(exc)}]: {exc}")
 
-    if out.get("available") and (out.get("asset_data") or not out.get("errors")):
+    # O1: streak/alert per aset + anti-poisoning. Saat global brief sendiri down, kegagalan
+    # aset hanyalah turunan global — alert ditekan agar tidak dobel. CATATAN: hasil GAGAL
+    # TIDAK pernah ditulis ke _ASSET_CACHE (invariant upstream: failure tidak boleh di-cache,
+    # lihat test_research_cache_and_ops_fixes). Alert tetap jalan via _note_oak_failure.
+    if out.get("available"):
+        _note_oak_success(f"asset:{sym}")
         _ASSET_CACHE[sym] = (now, dict(out))
+    else:
+        _note_oak_failure(
+            f"asset:{sym}",
+            str(out.get("reason", "all_tools_failed")),
+            suppress_alert=not bool(global_brief.get("available")),
+        )
     return out
 
 

@@ -82,7 +82,7 @@ jobs:
           DRY_RUN: ${{ (github.event.inputs.dry_run == 'true' || vars.DRY_RUN == 'true') && 'true' || 'false' }}
           GH_PAT: ${{ secrets.GH_PAT || secrets.GH_PATH || secrets.GITHUB_PAT || secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          JOB_TIMEOUT_MIN: "12"
+          JOB_TIMEOUT_MIN: "9"  # margin: timeout-minutes 12, setup (checkout+python+pip) sebelum JOB_START_MONO
           LOG_REDACT: "true"
           STRATEGY_CONFIG_JSON: ${{ vars.STRATEGY_CONFIG_JSON }}
           E5_SLIPPAGE_BASIS: ${{ vars.E5_SLIPPAGE_BASIS }}

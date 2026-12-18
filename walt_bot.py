@@ -2657,6 +2657,41 @@ def _flag_unprotected_position(opp: "Opportunity", order_id: Optional[str], marg
         )
 
 
+def _clear_unprotected_position(
+    contract_id: int, asset: Optional[str] = None
+) -> None:
+    """T-06 (batch 2): hapus flag posisi tanpa proteksi setelah proteksi TERBUKTI terpasang.
+    Sebelumnya flag dikunci manual (pesan di open_position), jadi satu kegagalan transient
+    _apply_auto_close_with_retry (3x) memblokir entry SEMUA workflow selamanya — padahal
+    siklus berikutnya bisa sukses memasang TP/SL. Pembersihan otomatis menyamakan fakta:
+    proteksi sudah terbukti -> gerbang boleh buka lagi.
+    """
+    try:
+        state, err = _load_execution_regime_strict()
+        if err:
+            # State tak terbaca bukan alasan menghapus catatan bahaya — biarkan fail-closed.
+            return
+        flags = state.get("unprotected_positions")
+        if not isinstance(flags, dict) or not flags:
+            return
+        key = str(contract_id)
+        if key not in flags:
+            return
+        flags.pop(key, None)
+        state["unprotected_positions"] = flags
+        _save_execution_regime(state)
+        label = asset if asset else f"CID_{contract_id}"
+        log.info(
+            f"✅ Proteksi {label} terbukti terpasang — flag "
+            "unprotected_positions dibersihkan otomatis"
+        )
+    except Exception as exc:
+        log.warning(
+            f"Gagal membersihkan flag unprotected untuk {asset or contract_id}: "
+            f"{type(exc).__name__}"
+        )
+
+
 def unprotected_positions_block_entry(regime_path: str = "logs/market_regime.json") -> Optional[str]:
     """Alasan string bila entry harus diblokir karena ada posisi tanpa proteksi terbukti."""
     state, err = _load_execution_regime_strict(regime_path)
@@ -3584,6 +3619,8 @@ def _record_position_close(
     exit_source: str = "",
 ) -> None:
     """Catat penutupan posisi ke Closed_Positions (Google Sheet), logs/closed_history.csv, closed_ids, dan set cooldown."""
+    # T-06: posisi ditutup => flag unprotected yang tersisa untuk kontrak ini tidak relevan lagi.
+    _clear_unprotected_position(pos.contract_id, pos.base_asset)
     pos_key = make_position_dedupe_key({
         "position_id": pos.position_id,
         "contract_id": pos.contract_id,
@@ -3950,6 +3987,10 @@ def evaluate_and_apply_position_risk(
     preview = client.preview_auto_close(pos.contract_id, tp=final_tp, sl=final_sl)
     if preview and preview.get("ok"):
         res = client.execute(preview["confirmationToken"])
+        if _close_executed_ok(res):
+            # T-06: proteksi terpasang TERBUKTI -> bersihkan flag unprotected_positions
+            # (satu kegagalan transient pasang TP/SL tidak boleh memblokir entry selamanya).
+            _clear_unprotected_position(pos.contract_id, pos.base_asset)
         return {
             "action": "UPDATE_AUTO_CLOSE",
             "detail": detail_str,
@@ -4560,7 +4601,17 @@ def check_daily_circuit_breaker(
     today_utc = now.strftime("%Y-%m-%d")
     lim = DAILY_LOSS_LIMIT_PCT if limit_pct is None else float(limit_pct)
 
-    state = _load_execution_regime(regime_path)
+    # T-05 (batch 2): `_load_execution_regime` longgar mengembalikan `{}` untuk file rusak —
+    # itu membuat CB di-anchor ulang dengan start_equity BARU dan `tripped` kemarin HILANG
+    # (fail-open: entry bisa jalan terus di hari yang sama saat rugi). Varian strict membedakan
+    # "file belum ada" dari "file rusak"; rusak = tripped fail-closed sampai state pulih.
+    state, regime_err = _load_execution_regime_strict(regime_path)
+    if regime_err:
+        log.error(
+            f"Circuit breaker harian: state tidak terbaca ({regime_err}) — "
+            "entry dihentikan sampai market_regime.json pulih (fail-closed)"
+        )
+        return True, "circuit breaker: state harian tidak terbaca -> entry dijeda (fail-closed)"
     cb = state.get("daily_circuit_breaker")
     if not isinstance(cb, dict) or cb.get("date_utc") != today_utc:
         cb = {
@@ -4692,10 +4743,19 @@ def check_drawdown_guard(
         try:
             import sheet_logger as _sl
             from tools.perf_metrics import count_unparsed_pnl_rows, parse_trades
-            rows, _status = _sl.fetch_sheet_csv_rows_ex(
+            rows, sheet_status = _sl.fetch_sheet_csv_rows_ex(
                 "Closed_Positions", expected_col_name="Exit Price ($)"
             )
-            trades = parse_trades(rows)[0] if rows else None
+            # T-12 (batch 2): bedakan "ledger TERBACA tapi 0 baris data" dari "ledger tak
+            # terbaca". Deployment baru punya ledger kosong yang sah — memblokir entry di
+            # sana selamanya (0 baris -> fail-closed) adalah fail-keras yang keliru: 0 negatif
+            # justru membuktikan drawdown masih di bawah batas. Status error tetap fail-closed.
+            if rows:
+                trades = parse_trades(rows)[0]
+            elif sheet_status in ("ok", "empty", "local_csv"):
+                trades = []
+            else:
+                trades = None
             # G10 (fail-closed): baris ber-PnL tak terbaca berarti ledger TIDAK membuktikan
             # drawdown masih di bawah batas. Baris itu bisa menyembunyikan kerugian nyata.
             unparsed = count_unparsed_pnl_rows(rows) if rows else 0

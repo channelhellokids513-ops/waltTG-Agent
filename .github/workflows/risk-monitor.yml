@@ -91,7 +91,11 @@ jobs:
           DRY_RUN: ${{ (github.event.inputs.dry_run == 'true' || vars.DRY_RUN == 'true') && 'true' || 'false' }}
           GH_PAT: ${{ secrets.GH_PAT || secrets.GH_PATH || secrets.GITHUB_PAT || secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          JOB_TIMEOUT_MIN: "20"
+          JOB_TIMEOUT_MIN: "16"  # margin: timeout-minutes 20, setup (checkout+python+pip) makan 2-5 mnt sebelum JOB_START_MONO
+          # F-6: knob dinamika monitor yang dibaca walt_bot.py (default kode: true/true/false) — bisa dikontrol via GitHub variables.
+          DYNAMIC_MONITOR_SUBCYCLE: ${{ vars.DYNAMIC_MONITOR_SUBCYCLE || 'true' }}
+          ADAPTIVE_EXECUTION_ENABLED: ${{ vars.ADAPTIVE_EXECUTION_ENABLED || 'true' }}
+          GEAR_3_FULL_RESEARCH: ${{ vars.GEAR_3_FULL_RESEARCH || 'false' }}
           LOG_REDACT: "true"
           STRATEGY_CONFIG_JSON: ${{ vars.STRATEGY_CONFIG_JSON }}
           # K4 (2026-11-27): leg SHORT Engine 1 default NONAKTIF (16 SHORT, 2 menang, net -$0.879).

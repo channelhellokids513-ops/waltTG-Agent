@@ -257,7 +257,7 @@ def adx_series(high, low, close, length: int = 14) -> list[float | None]:
     dx: list[float] = []
     for index in range(size):
         base = smoothed_tr[index]
-        if base is None or base <= 0:
+        if base is None or math.isnan(base) or base <= 0:
             dx.append(0.0)
             continue
         plus_di = 100.0 * (smoothed_plus[index] or 0.0) / base
@@ -310,7 +310,7 @@ def base_half_life(pool: "LiquidityPool", params: GravityParams) -> float:
 
 def distance_to_zone_atr(zone_low: float, zone_high: float, close: float, current_atr: float) -> float:
     """``getDistanceToZoneATR`` (L1314-L1329): current close to the nearer zone edge."""
-    if current_atr <= 0:
+    if current_atr is None or math.isnan(current_atr) or current_atr <= 0:
         return 0.0
     if close < zone_low:
         return (zone_low - close) / current_atr
@@ -321,7 +321,7 @@ def distance_to_zone_atr(zone_low: float, zone_high: float, close: float, curren
 
 def adaptive_trend_scale(timeframe_seconds: float) -> float:
     """``getAdaptiveTrendInfluenceScale`` (L1406-L1428)."""
-    if not timeframe_seconds or timeframe_seconds <= 0:
+    if not timeframe_seconds or math.isnan(timeframe_seconds) or timeframe_seconds <= 0:
         return 1.00
     five_minutes = 300.0
     fifteen_minutes = 15.0 * 60.0
@@ -491,7 +491,7 @@ def zone_bounds(
     params: GravityParams,
 ) -> tuple[float, float]:
     """``getPoolZoneBounds`` (L742-L768). Returns (nan, nan) when ATR is unusable."""
-    if pool_atr <= 0:
+    if pool_atr is None or math.isnan(pool_atr) or pool_atr <= 0:
         return float("nan"), float("nan")
     if member_count <= 1:
         zone_low = centroid - pool_atr * params.isolated_zone_half_atr
@@ -1135,7 +1135,7 @@ def analyze_market_gravity(
 
     for index in range(size):
         current_atr = atr_values[index]
-        if current_atr is None or current_atr <= 0:
+        if current_atr is None or math.isnan(current_atr) or current_atr <= 0:
             continue  # warm-up: Pine gates structure detection on not na(atr)
 
         if index in pivot_highs:
@@ -1201,7 +1201,7 @@ def analyze_market_gravity(
 
     last = size - 1
     final_atr = atr_values[last]
-    if final_atr is None or final_atr <= 0:
+    if final_atr is None or math.isnan(final_atr) or final_atr <= 0:
         return MarketGravityResult(status="insufficient_data", bars=size,
                                    notes=notes + ["ATR unavailable on the last bar"])
 
@@ -1248,7 +1248,7 @@ def forecast_first_passage(
     import random
 
     start, atr = snapshot.close, snapshot.atr
-    if atr <= 0 or simulations <= 0 or horizon_bars <= 0:
+    if atr is None or math.isnan(atr) or atr <= 0 or simulations <= 0 or horizon_bars <= 0:
         return {"usable": 0.0}
     rng = random.Random(seed)
     gaussian = rng.gauss
