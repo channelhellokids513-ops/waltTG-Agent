@@ -1259,6 +1259,28 @@ class WaltClient:
         httpx.PoolTimeout,
     )
     _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Error transien di LEVEL PAYLOAD JSON-RPC (HTTP 200 + result.isError): relay Walt
+    # menandai retryable:true atau message memuat status 5xx / upstream. _call me-retry
+    # terbatas untuk tool baca & prepare; perps_execute_operation TIDAK pernah diulang
+    # (hasil mungkin sudah diterapkan walau respons gagal -> reconcile before retry).
+    _MCP_PAYLOAD_RETRY_ATTEMPTS = 3
+    _MCP_PAYLOAD_RETRY_BACKOFF = (1.0, 2.0)
+    _MCP_NO_RETRY_TOOLS = {"perps_execute_operation"}
+    _MCP_TRANSIENT_ERR_MARKERS = (
+        '"retryable":true',
+        '"retryable": true',
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "unable to load",
+        "upstream_error",
+    )
+
+    @staticmethod
+    def _is_transient_mcp_error(err_text: str) -> bool:
+        low = err_text.lower()
+        return any(m in low for m in WaltClient._MCP_TRANSIENT_ERR_MARKERS)
 
     def _post_mcp_with_retry(self, tool_label: str, payload: dict, _auth_retried: bool = False) -> httpx.Response:
         """
@@ -1348,7 +1370,32 @@ class WaltClient:
         content = result.get("content", [])
         if isinstance(result, dict) and result.get("isError"):
             err_text = content[0].get("text", str(result)) if content else str(result)
-            raise RuntimeError(f"Walt MCP error ({tool}): {err_text}")
+            max_attempts = (
+                self._MCP_PAYLOAD_RETRY_ATTEMPTS
+                if tool not in self._MCP_NO_RETRY_TOOLS
+                and self._is_transient_mcp_error(err_text)
+                else 1
+            )
+            for attempt in range(1, max_attempts + 1):
+                if attempt > 1:
+                    delay = self._MCP_PAYLOAD_RETRY_BACKOFF[attempt - 2]
+                    log.warning(
+                        f"WaltClient._call({tool}) payload error transien "
+                        f"(attempt {attempt}/{max_attempts}); retry {delay}s: {err_text[:200]}"
+                    )
+                    time.sleep(delay)
+                    r = self._post_mcp_with_retry(tool, payload, _auth_retried=_retry)
+                    data = r.json()
+                    if "error" in data:
+                        raise RuntimeError(f"Walt error: {data['error']}")
+                    result = data.get("result") or {}
+                    content = result.get("content", [])
+                if isinstance(result, dict) and result.get("isError"):
+                    err_text = content[0].get("text", str(result)) if content else str(result)
+                    if attempt < max_attempts and self._is_transient_mcp_error(err_text):
+                        continue
+                    raise RuntimeError(f"Walt MCP error ({tool}): {err_text}")
+                break
         if content and content[0].get("type") == "text":
             raw_text = content[0]["text"]
             try:
@@ -7754,6 +7801,54 @@ def build_safe_stdout_summary(command: str, result: Any) -> dict[str, Any]:
     return {k: v for k, v in summary.items() if v is not None}
 
 
+MONITOR_ALERT_STATE_PATH = "logs/monitor_api_alert_state.json"
+MONITOR_ALERT_COOLDOWN_SEC = 1800.0  # dedup alert: maks 1 Telegram per 30 menit
+
+
+def _handle_monitor_failure(exc: Exception) -> None:
+    """Saat risk monitor gagal total (mis. API Walt down): tulis summary jujur + alert dedup.
+
+    Tidak menyembunyikan kegagalan: exception tetap di-raise oleh caller sehingga run
+    workflow tetap failure (guard mati harus terlihat). Alert Telegram dibatasi cooldown
+    agar outage panjang tidak membanjiri chat tiap 10 menit.
+    """
+    err_text = str(exc)
+    log.error(f"risk_monitor_run GAGAL: {err_text}")
+    try:
+        os.makedirs("logs", exist_ok=True)
+        with open("logs/last_safe_summary.json", "w", encoding="utf-8") as f:
+            json.dump({
+                "status": "error",
+                "error": err_text[:500],
+                "positions_checked": 0,
+                "actions_count": 0,
+            }, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        log.warning(f"Gagal menulis failure summary monitor ({type(e).__name__}): {e}")
+    if "Walt MCP error" not in err_text and "Walt error" not in err_text:
+        return  # bukan kegagalan relay Walt; tanpa alert khusus
+    try:
+        now = time.time()
+        last_sent = 0.0
+        if os.path.exists(MONITOR_ALERT_STATE_PATH):
+            try:
+                with open(MONITOR_ALERT_STATE_PATH, "r", encoding="utf-8") as f:
+                    last_sent = float(json.load(f).get("ts", 0) or 0)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                last_sent = 0.0
+        if now - last_sent < MONITOR_ALERT_COOLDOWN_SEC:
+            return
+        send_telegram(
+            "[RISK MONITOR GAGAL] Kemungkinan API Walt sedang bermasalah.\n"
+            f"`{md_escape(err_text[:300])}`\n"
+            "Run tetap merah; alert berikutnya maks 30 menit lagi."
+        )
+        with open(MONITOR_ALERT_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"ts": now}, f)
+    except Exception as e:
+        log.warning(f"Gagal kirim alert monitor API ({type(e).__name__}): {e}")
+
+
 def _emit_cli_result(command: str, result: Any) -> None:
     # Ronde 7: satu rangkuman kegagalan input per siklus (warning teragregasi + alert Telegram
     # bila lewat ambang) SEBELUM ringkasan dibuat, supaya health-nya ikut tersimpan & tercetak.
@@ -8289,7 +8384,11 @@ def main(command: str = "scan"):
         _emit_cli_result(command, result)
 
     elif command == "monitor":
-        result = risk_monitor_run(client)
+        try:
+            result = risk_monitor_run(client)
+        except Exception as exc:
+            _handle_monitor_failure(exc)
+            raise
         # Send Telegram kalau ada aksi
         if result.get("actions"):
             send_telegram(format_monitor_actions_telegram(result["actions"]))
