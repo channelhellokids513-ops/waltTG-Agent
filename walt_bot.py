@@ -2739,6 +2739,68 @@ def _clear_unprotected_position(
         )
 
 
+def _prune_unprotected_positions(
+    client: Any,
+    *,
+    open_positions: Optional[list[Any]] = None,
+    regime_path: str = "logs/market_regime.json",
+) -> list[str]:
+    """Hapus flag `unprotected_positions` yang basi bila `contract_id`-nya sudah TIDAK ada di
+    daftar posisi terbuka bursa (`list_positions(statuses=['open'])`).
+
+    Tetap 100% fail-closed:
+    - Bila tidak ada flag -> langsung return `[]` (0 panggilan API).
+    - Bila state rusak/tak terbaca -> jangan hapus apa pun.
+    - Bila `list_positions` gagal/exception atau respons bukan list/dict -> jangan hapus apa pun.
+    - Bila `contract_id` masih ada di posisi terbuka -> tetap dipertahankan & memblokir entry.
+    """
+    state, err = _load_execution_regime_strict(regime_path)
+    if err:
+        return []
+    flags = state.get("unprotected_positions")
+    if not isinstance(flags, dict) or not flags:
+        return []
+
+    try:
+        if open_positions is None:
+            if client is None:
+                return []
+            raw = client.list_positions(statuses=["open"])
+            if not isinstance(raw, (dict, list)):
+                return []
+            pos_rows = _extract_positions(raw)
+        else:
+            pos_rows = open_positions
+    except Exception as exc:
+        log.warning(
+            f"_prune_unprotected_positions: gagal membaca posisi terbuka ({type(exc).__name__}) "
+            "— flag unprotected_positions dipertahankan (fail-closed)"
+        )
+        return []
+
+    open_cids: set[str] = set()
+    for p in pos_rows:
+        cid = getattr(p, "contract_id", None) if not isinstance(p, dict) else p.get("contract_id")
+        if cid is not None and str(cid).strip() != "":
+            open_cids.add(str(cid).strip())
+
+    removed: list[str] = []
+    for key in list(flags.keys()):
+        if str(key).strip() not in open_cids:
+            entry = flags.pop(key, None)
+            label = str((entry or {}).get("asset") or f"CID_{key}") if isinstance(entry, dict) else f"CID_{key}"
+            removed.append(label)
+
+    if removed:
+        state["unprotected_positions"] = flags
+        _save_execution_regime(state, regime_path)
+        log.info(
+            f"🧹 Flag unprotected_positions basi dibersihkan otomatis (posisi sudah tertutup di bursa): "
+            f"{', '.join(removed)}"
+        )
+    return removed
+
+
 def unprotected_positions_block_entry(regime_path: str = "logs/market_regime.json") -> Optional[str]:
     """Alasan string bila entry harus diblokir karena ada posisi tanpa proteksi terbukti."""
     state, err = _load_execution_regime_strict(regime_path)
@@ -2822,6 +2884,7 @@ def open_position(
         _set_last_open_failure("ENTRY_PAUSED aktif")
         log.warning("ENTRY_PAUSED: entry dibatalkan")
         return None
+    _prune_unprotected_positions(client)
     unprotected = unprotected_positions_block_entry()
     if unprotected:
         _set_last_open_failure(f"entry diblokir: posisi tanpa proteksi ({unprotected})")

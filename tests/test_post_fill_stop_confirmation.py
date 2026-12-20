@@ -102,6 +102,8 @@ def test_unprotected_position_blocks_next_entry(isolate):
     assert walt_bot.unprotected_positions_block_entry() is not None
 
     client2 = StopClient(auto_close_ok=True)
+    # Simulasikan posisi BTC (cid=17) memang MASIH terbuka di bursa tanpa proteksi
+    client2.list_positions = lambda statuses=None: {"positions": [{"contract_id": 17, "side": "long"}]}
     assert walt_bot.open_position(client2, make_opp(cid=99, asset="ETH"), margin=2.5,
                                   leverage=2, resolved=(2.5, 100.0)) is None
     assert client2.ac_attempts == 0, "entry baru tidak boleh berjalan selagi ada posisi tanpa proteksi"
