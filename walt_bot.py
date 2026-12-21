@@ -5684,66 +5684,87 @@ def _maybe_run_adaptive_executions(
     elapsed_market_min = (now - last_market_ts) / 60.0
     elapsed_crypto_min = (now - last_crypto_ts) / 60.0
 
-    # Pengecekan tercepat 60m (toleransi 55m), atau 45m khusus jika baru saja benar-benar tutup TP profit
-    min_wait = 45.0 if recent_tp_closed else 55.0
-    if elapsed_market_min < min_wait and elapsed_crypto_min < min_wait:
-        # 10-Minute Zero-Wait Continuous TradingView Radar (tanpa menunggu 55m..12h saat sinyal muncul)
+    def _try_tv_10m_radar(allow_crypto_radar: bool, allow_market_radar: bool) -> list[dict]:
+        """10-Minute Zero-Wait Continuous TradingView Radar (berjalan di <min_wait maupun saat GEAR_0 tidur)."""
+        if not allow_crypto_radar and not allow_market_radar:
+            return []
         try:
             import tv_signal_engine as _tv
 
-            if _tv.is_tv_continuous_radar_enabled() and isinstance(client, WaltClient):
-                last_radar_ts = float(state.get("last_tv_radar_ts", 0.0) or 0.0)
-                if (now - last_radar_ts) / 60.0 >= 8.0:
-                    state["last_tv_radar_ts"] = now
-                    _save_execution_regime(state, regime_path=regime_path)
-                    if not contracts_by_id:
-                        c_data = client.list_contracts()
-                        for c in c_data.get("contracts", []):
-                            contracts_by_id[c["contract_id"]] = c
-                    all_c = list(contracts_by_id.values())
-                    if all_c:
-                        now_dt = datetime.now(timezone.utc)
-                        us_open, _ = is_us_stock_market_open_utc(now_utc=now_dt)
-                        comm_open = classify_asset_market_session("XAU", now_utc=now_dt)[0] == "OPEN"
-                        c_sigs = _tv.scan_tv_trend_opportunities(
-                            all_c,
-                            allow_stocks=False,
-                            allow_commodities=False,
-                            allow_crypto=True,
-                            min_vol_24h=MIN_VOL_24H,
-                            max_signals=3,
-                            allowed_stocks=ALLOWED_STOCKS,
-                            commodity_checker=is_commodity_asset,
-                            blacklist=MEMECOIN_BLACKLIST,
-                        )
-                        m_sigs = _tv.scan_tv_trend_opportunities(
-                            all_c,
-                            allow_stocks=us_open,
-                            allow_commodities=comm_open,
-                            allow_crypto=False,
-                            min_vol_24h=MIN_VOL_24H,
-                            max_signals=3,
-                            allowed_stocks=ALLOWED_STOCKS,
-                            commodity_checker=is_commodity_asset,
-                            blacklist=MEMECOIN_BLACKLIST,
-                        )
-                        radar_actions: list[dict] = []
-                        dry_run_r = os.getenv("DRY_RUN", "false").lower() == "true"
-                        if c_sigs:
-                            log.info(f"📡 [TV RADAR 10m] {len(c_sigs)} sinyal Crypto terdeteksi — memicu crypto_execute...")
-                            c_res = crypto_execute(client, dry_run=dry_run_r, radar_trigger=True)
-                            cnt = len([e for e in c_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
-                            radar_actions.append({"asset": "CRYPTO_UNIVERSE", "action": "TV_RADAR_CRYPTO", "detail": f"{len(c_sigs)} sig -> {cnt} opened"})
-                        if m_sigs:
-                            log.info(f"📡 [TV RADAR 10m] {len(m_sigs)} sinyal Market/Komoditas terdeteksi — memicu market_execute...")
-                            m_res = market_execute(client, dry_run=dry_run_r, radar_trigger=True)
-                            cnt = len([e for e in m_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
-                            radar_actions.append({"asset": "MARKET_UNIVERSE", "action": "TV_RADAR_MARKET", "detail": f"{len(m_sigs)} sig -> {cnt} opened"})
-                        if radar_actions:
-                            return radar_actions
+            if not (_tv.is_tv_continuous_radar_enabled() and isinstance(client, WaltClient)):
+                return []
+            last_radar_ts = float(state.get("last_tv_radar_ts", 0.0) or 0.0)
+            if (now - last_radar_ts) / 60.0 < 8.0:
+                return []
+            state["last_tv_radar_ts"] = now
+            _save_execution_regime(state, regime_path=regime_path)
+            if not contracts_by_id:
+                c_data = client.list_contracts()
+                for c in c_data.get("contracts", []):
+                    contracts_by_id[c["contract_id"]] = c
+            all_c = list(contracts_by_id.values())
+            if not all_c:
+                return []
+            now_dt = datetime.now(timezone.utc)
+            us_open, _ = is_us_stock_market_open_utc(now_utc=now_dt)
+            comm_open = classify_asset_market_session("XAU", now_utc=now_dt)[0] == "OPEN"
+            allowed_crypto_radar = None if get_crypto_forecast_universe_mode() == "all" else ALLOWED_CRYPTO
+            c_sigs = (
+                _tv.scan_tv_trend_opportunities(
+                    all_c,
+                    allow_stocks=False,
+                    allow_commodities=False,
+                    allow_crypto=True,
+                    min_vol_24h=MIN_VOL_24H,
+                    max_signals=3,
+                    allowed_stocks=ALLOWED_STOCKS,
+                    allowed_crypto=allowed_crypto_radar,
+                    commodity_checker=is_commodity_asset,
+                    blacklist=MEMECOIN_BLACKLIST,
+                )
+                if allow_crypto_radar
+                else []
+            )
+            m_sigs = (
+                _tv.scan_tv_trend_opportunities(
+                    all_c,
+                    allow_stocks=us_open,
+                    allow_commodities=comm_open,
+                    allow_crypto=False,
+                    min_vol_24h=MIN_VOL_24H,
+                    max_signals=3,
+                    allowed_stocks=ALLOWED_STOCKS,
+                    commodity_checker=is_commodity_asset,
+                    blacklist=MEMECOIN_BLACKLIST,
+                )
+                if allow_market_radar
+                else []
+            )
+            log.info(
+                f"📡 [TV RADAR 10m] Dipindai {len(all_c)} kontrak: "
+                f"crypto={len(c_sigs)} sinyal, market={len(m_sigs)} sinyal"
+            )
+            radar_actions: list[dict] = []
+            dry_run_r = os.getenv("DRY_RUN", "false").lower() == "true"
+            if c_sigs:
+                log.info(f"📡 [TV RADAR 10m] {len(c_sigs)} sinyal Crypto terdeteksi — memicu crypto_execute...")
+                c_res = crypto_execute(client, dry_run=dry_run_r, radar_trigger=True)
+                cnt = len([e for e in c_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
+                radar_actions.append({"asset": "CRYPTO_UNIVERSE", "action": "TV_RADAR_CRYPTO", "detail": f"{len(c_sigs)} sig -> {cnt} opened"})
+            if m_sigs:
+                log.info(f"📡 [TV RADAR 10m] {len(m_sigs)} sinyal Market/Komoditas terdeteksi — memicu market_execute...")
+                m_res = market_execute(client, dry_run=dry_run_r, radar_trigger=True)
+                cnt = len([e for e in m_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
+                radar_actions.append({"asset": "MARKET_UNIVERSE", "action": "TV_RADAR_MARKET", "detail": f"{len(m_sigs)} sig -> {cnt} opened"})
+            return radar_actions
         except Exception as exc:
             log.warning(f"TV 10m Radar dilewati: {type(exc).__name__}: {exc}")
-        return []
+            return []
+
+    # Pengecekan tercepat 60m (toleransi 55m), atau 45m khusus jika baru saja benar-benar tutup TP profit
+    min_wait = 45.0 if recent_tp_closed else 55.0
+    if elapsed_market_min < min_wait and elapsed_crypto_min < min_wait:
+        return _try_tv_10m_radar(True, True)
 
     # Ambil daftar kontrak jika belum ada untuk mengevaluasi peluang funding terkini
     if not contracts_by_id:
@@ -5777,7 +5798,7 @@ def _maybe_run_adaptive_executions(
     due_crypto = elapsed_crypto_min >= (c_interval - 2.0) or c_tp_boost
 
     if not due_market and not due_crypto:
-        return []
+        return _try_tv_10m_radar(True, True)
 
     # Cek balance & kuota slot sebelum mengeksekusi (Gear 0 Smart Gatekeeper)
     try:
@@ -7092,8 +7113,13 @@ def market_execute(
                     min_vol_24h=MIN_VOL_24H,
                     max_signals=4,
                     allowed_stocks=ALLOWED_STOCKS,
+                    allowed_crypto=(None if get_crypto_forecast_universe_mode() == "all" else target_universe),
                     commodity_checker=is_commodity_asset,
                     blacklist=MEMECOIN_BLACKLIST,
+                )
+                log.info(
+                    f"🔎 [COVERAGE ENGINE 3 TV {category_key.upper()}] kontrak diperiksa: "
+                    f"{len(contracts_data['contracts'])} → {len(e3_raw)} sinyal"
                 )
                 if e3_raw:
                     opps.extend(_convert_forecast_dicts_to_opps(e3_raw, f"ENGINE 3 TV {category_key.upper()}"))

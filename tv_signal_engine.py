@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 import json, math, os, shutil, subprocess, threading, time
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Sequence
@@ -138,26 +138,70 @@ def _num(x: Any, default: Optional[float] = 0.0) -> Optional[float]:
 
 def _clamp(x: float, lo: float, hi: float) -> float: return max(lo, min(hi, x))
 
-def scan_tv_trend_opportunities(contracts, *, snapshots=None, exclude_assets=None, allow_stocks=True, allow_commodities=True, allow_crypto=True, min_vol_24h=1_000_000.0, max_signals=4, allowed_stocks=None, commodity_checker=None, blacklist=None) -> list[dict[str, Any]]:
-    contracts = list(contracts or []); assets = [str(c.get("asset", "")) for c in contracts if isinstance(c, dict)]
-    snaps = snapshots or fetch_tv_snapshots(assets); excluded = {str(x).upper() for x in (exclude_assets or [])}; blocked = {str(x).upper() for x in (blacklist or [])}; allowed = None if allowed_stocks is None else {str(x).upper() for x in allowed_stocks}
-    results = []
+def scan_tv_trend_opportunities(contracts, *, snapshots=None, exclude_assets=None, allow_stocks=True, allow_commodities=True, allow_crypto=True, min_vol_24h=1_000_000.0, max_signals=4, allowed_stocks=None, commodity_checker=None, blacklist=None, allowed_crypto=None) -> list[dict[str, Any]]:
+    contracts = [c for c in (contracts or []) if isinstance(c, dict)]
+    excluded = {str(x).upper() for x in (exclude_assets or [])}
+    blocked = {str(x).upper() for x in (blacklist or [])}
+    allowed = None if allowed_stocks is None else {str(x).upper() for x in allowed_stocks}
+    allowed_crypto_set = None if allowed_crypto is None else {str(x).upper() for x in allowed_crypto}
+    # Pass 1: normalisasi simbol (base_asset > asset) + dedupe per simbol pilih volume terbesar
+    # (fallback ke snapshot.volume hanya bila snapshots disediakan & volume kontrak 0).
+    best: dict[str, dict[str, Any]] = {}
+    vols: dict[str, float] = {}
     for c in contracts:
-        asset = str(c.get("asset", "")); key = asset.upper(); s = snaps.get(asset) or snaps.get(key)
-        if not s or key in excluded or key in blocked: continue
-        cls = str(c.get("asset_class", c.get("class", "crypto"))).lower()
-        if ("stock" in cls or "etf" in cls or "index" in cls) and (not allow_stocks or (allowed is not None and key not in allowed)): continue
-        if "commod" in cls and (not allow_commodities or (commodity_checker and not commodity_checker(c))): continue
-        if "crypto" in cls and not allow_crypto: continue
-        close = float(s.close or 0); vol = float(c.get("volume_24h", c.get("volume", s.volume)) or 0); atr = float(s.atr_1h or 0)
-        if close <= 0 or vol < min_vol_24h or atr / close < .006: continue
+        asset = str(c.get("base_asset") or c.get("asset") or "")
+        key = asset.strip().upper()
+        if not key or key in excluded or key in blocked: continue
+        vol = _num(c.get("volume_24h_usd", c.get("volume_24h", c.get("volume", 0))), 0.0) or 0.0
+        if snapshots:
+            s = snapshots.get(asset) or snapshots.get(key)
+            if vol <= 0 and s is not None: vol = float(getattr(s, "volume", 0) or 0)
+        if key not in best or vol > vols.get(key, 0.0):
+            best[key] = c
+            vols[key] = vol
+    # Pass 2: deteksi kelas aset (aman untuk kontrak live Walt tanpa asset_class) + gate +
+    # pra-filter volume SEBELUM fetch snapshot (hemat request).
+    candidates: dict[str, dict[str, Any]] = {}
+    cand_vols: dict[str, float] = {}
+    for key, c in best.items():
+        raw_cls = str(c.get("asset_class") or c.get("class") or "").strip().lower()
+        is_comm = ("commod" in raw_cls) or (key in _COMMODITIES)
+        if not is_comm and commodity_checker is not None:
+            try:
+                is_comm = bool(commodity_checker(key))
+            except TypeError:
+                is_comm = bool(commodity_checker(c))
+        is_stock = (not is_comm) and (any(t in raw_cls for t in ("stock", "etf", "index")) or
+                                      (allowed is not None and key in allowed) or
+                                      (allowed is None and key in _STOCKS))
+        is_crypto = (not is_comm) and (not is_stock)
+        if is_comm:
+            if not allow_commodities: continue
+        elif is_stock:
+            if not allow_stocks or (allowed is not None and key not in allowed): continue
+        else:
+            if not allow_crypto or (allowed_crypto_set is not None and key not in allowed_crypto_set): continue
+        if vols[key] < min_vol_24h: continue
+        candidates[key] = c
+        cand_vols[key] = vols[key]
+    snaps = snapshots
+    if snaps is None:
+        snaps = fetch_tv_snapshots([str(c.get("base_asset") or c.get("asset") or "") for c in candidates.values()])
+    results = []
+    for key, c in candidates.items():
+        asset = str(c.get("base_asset") or c.get("asset") or "")
+        s = snaps.get(asset) or snaps.get(key)
+        if not s: continue
+        close = float(s.close or 0); atr = float(s.atr_1h or 0)
+        if close <= 0 or atr / close < .006: continue
         side = "long" if (s.rec_ma_4h >= .30 and s.rec_ma_1h >= .40 and close > s.ema20_1h > s.ema50_1h and s.adx_1h >= 22 and s.plus_di_1h > s.minus_di_1h and s.macd_1h > s.macd_signal_1h and s.rec_all_15m >= .15 and 42 <= s.rsi_1h <= 68) else "short" if (s.rec_ma_4h <= -.30 and s.rec_ma_1h <= -.40 and close < s.ema20_1h < s.ema50_1h and s.adx_1h >= 22 and s.minus_di_1h > s.plus_di_1h and s.macd_1h < s.macd_signal_1h and s.rec_all_15m <= -.15 and 32 <= s.rsi_1h <= 58) else None
         if not side: continue
-        funding = float(c.get("funding_daily", float(c.get("funding_rate_hourly", 0) or 0)*24) or 0); adverse = max(0.0, funding if side == "long" else -funding)
+        funding = float(c["funding_daily"]) if c.get("funding_daily") is not None else float(c.get("funding_rate_hourly", 0.0) or 0.0) * 24.0
+        adverse = max(0.0, funding if side == "long" else -funding)
         if adverse > .0015: continue
         slip = float(c.get("price_slippage", c.get("slippage", 0)) or 0); atr_est = _clamp((atr/close)*math.sqrt(24), .014, .060); sl = round(_clamp(1.1*atr_est, .015, .035), 4); tp = round(max(.022, 1.6*sl), 4); cost = max(.0028, .0018+max(0, slip)); gross = round(max(.0075, .45*tp), 6); edge = round(gross-cost-adverse, 6)
         if edge < .0018: continue
-        results.append({"contract_id":c.get("contract_id",c.get("id",asset)),"asset":asset,"side":side,"setup":"TV3_MTF_TREND_LONG" if side=="long" else "TV3_MTF_TREND_SHORT","sl_pct":sl,"tp_pct":tp,"max_hold_hours":36.0,"expected_gross_pct":gross,"expected_net_edge_pct":edge,"adverse_funding_daily":adverse,"funding_daily":funding,"volume_24h":vol,"max_leverage":c.get("max_leverage",1),"min_size_base":c.get("min_size_base",0),"max_size_base":c.get("max_size_base",0),"max_size_quote":c.get("max_size_quote",0),"price_slippage":slip,"reason":f"TV MTF trend {side}; MA4h={s.rec_ma_4h:+.2f}, MA1h={s.rec_ma_1h:+.2f}, ADX={s.adx_1h:.1f}, edge={edge:.4%}"})
+        results.append({"contract_id":c.get("contract_id",c.get("id",asset)),"asset":asset,"side":side,"setup":"TV3_MTF_TREND_LONG" if side=="long" else "TV3_MTF_TREND_SHORT","sl_pct":sl,"tp_pct":tp,"max_hold_hours":36.0,"expected_gross_pct":gross,"expected_net_edge_pct":edge,"adverse_funding_daily":adverse,"funding_daily":funding,"volume_24h":cand_vols[key],"max_leverage":c.get("max_leverage",1),"min_size_base":c.get("min_size_base",0),"max_size_base":c.get("max_size_base",0),"max_size_quote":c.get("max_size_quote",0),"price_slippage":slip,"reason":f"TV MTF trend {side}; MA4h={s.rec_ma_4h:+.2f}, MA1h={s.rec_ma_1h:+.2f}, ADX={s.adx_1h:.1f}, edge={edge:.4%}"})
     return sorted(results,key=lambda x:x["expected_net_edge_pct"],reverse=True)[:max(0,int(max_signals))]
 
 def _score(v: Any) -> float:
@@ -175,13 +219,46 @@ def _opp_get(opp: Any, key: str, default: Any = None) -> Any:
 
 
 def evaluate_weighted_60_20_20_decision(opp, research, tv_snap, *, is_us_stock: bool = False, max_p5_risk: float = 0.70, mode: str = "tv_weighted") -> tuple[Literal["GO", "HALF", "SKIP"], str, float]:
-    research = research or {}; side = str(_opp_get(opp, "side", "long")).lower(); direction = 1 if side in ("long","buy") else -1
+    side = str(_opp_get(opp, "side", "long")).lower(); direction = 1 if side in ("long","buy") else -1
     tv = _score(getattr(tv_snap,"rec_all_1h",0))*direction if tv_snap else 0.0
     funding_val = _num(_opp_get(opp, "funding_daily", _opp_get(opp, "funding_rate_daily", 0)), 0) or 0
     fund = _clamp((-funding_val if direction > 0 else funding_val)/.005,-1,1)
-    news = _score(research.get("news_score", research.get("sentiment_score", research.get("news_sentiment",0))))
-    p5 = _score(research.get("P5_risk_catalysts", research.get("p5_risk_catalysts",0)))
-    days_r = _num(research.get("days_to_earnings"),None); days_t = getattr(tv_snap,"days_to_earnings",None) if tv_snap else None
+    if isinstance(research, dict):
+        # Perilaku dict lama (unit test lama): skor berita mentah, P5 langsung, dst.
+        news = _score(research.get("news_score", research.get("sentiment_score", research.get("news_sentiment",0))))
+        p5 = _score(research.get("P5_risk_catalysts", research.get("p5_risk_catalysts",0)))
+        days_r = _num(research.get("days_to_earnings"),None)
+        news_status = str(research.get("news_status", "") or "").upper()
+        news_available = research.get("news_available", bool(research))
+        is_split = False
+    elif research is None:
+        news = 0.0; p5 = 0.0; days_r = None
+        news_status = ""; news_available = False; is_split = False
+        if is_us_stock:
+            return "SKIP", "riset tidak tersedia (saham wajib riset segar E3)", 0.0
+    else:
+        # Objek Research (dataclass walt_bot.Research / llm_research.Research) tanpa AttributeError.
+        sent = str(getattr(research, "news_sentiment", "") or "").strip().lower()
+        cons = str(getattr(research, "consensus", "") or "").strip().upper()
+        news_usable = sent in ("bullish", "bearish", "neutral") and cons not in ("NO_DATA", "NONE", "UNKNOWN")
+        if is_us_stock and not news_usable:
+            return "SKIP", "riset basi / tidak tersedia (saham wajib riset segar E3)", 0.0
+        days_r = _num(getattr(research, "days_to_earnings", None), None)
+        p1_p7 = getattr(research, "p1_to_p7_scores", None) or {}
+        p5 = _score(p1_p7.get("P5_risk_catalysts", p1_p7.get("p5_risk_catalysts", 0.0)))
+        if news_usable:
+            raw_fs = float(getattr(research, "final_score", 0.0) or 0.0)
+            if abs(raw_fs) < 1e-9 and sent in ("bullish", "bearish"):
+                conf = _clamp(float(getattr(research, "confidence", 0.5) or 0.5), 0.0, 1.0)
+                raw_fs = conf if sent == "bullish" else -conf
+            news = _clamp(raw_fs * direction, -1.0, 1.0)
+        else:
+            news = 0.0
+        news_status = ""; news_available = news_usable
+        is_split = (str(getattr(research, "overall_consensus_level", "") or "").upper() == "SPLIT"
+                    or str(getattr(research, "vendor_alignment", "") or "").lower() == "split"
+                    or cons in ("SPLIT", "CONFLICT"))
+    days_t = getattr(tv_snap,"days_to_earnings",None) if tv_snap else None
     if is_us_stock and any(d is not None and d <= 7 for d in (days_r,days_t)): verdict="SKIP"
     elif p5 >= max_p5_risk: verdict="SKIP"
     else: verdict=None
@@ -198,7 +275,7 @@ def evaluate_weighted_60_20_20_decision(opp, research, tv_snap, *, is_us_stock: 
         else: total=.6*tv+.2*fund+.2*news
         if total >= .35 and tv >= .15:
             verdict="GO"; mult=round(_clamp(1+(total-.35)*.4,1,1.2),2)
-            if str(research.get("news_status", "")).upper() in {"SPLIT","CONFLICT"} or (is_us_stock and not research.get("news_available", bool(research))): verdict,mult="HALF",.5
+            if news_status in {"SPLIT","CONFLICT"} or (is_us_stock and not news_available) or is_split: verdict,mult="HALF",.5
         elif total >= .18 and tv >= .05: verdict,mult="HALF",.5
         else: verdict,mult="SKIP",0.0
         if severe_cap and verdict == "GO": verdict,mult="HALF",.5
