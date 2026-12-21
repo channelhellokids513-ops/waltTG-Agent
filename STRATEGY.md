@@ -1,25 +1,25 @@
-# Strategi Walt Perps Funding Arbitrage — E2E
+# Strategi Walt Perps Multi-Engine & 60/20/20 TradingView — E2E
 
 **Pemilik:** Rizal Dicky  
 **Dibuat:** 13 November 2026  
-**Terakhir Diperbarui:** 22 November 2026 (4-Voter Swarm GLM-5.3/MiniMax M3/Haiku 5.5 + GLM-5.3 CRO + OAK Research MCP + 4-Tier Gear 0–3 + SFT `Data Training`)  
+**Terakhir Diperbarui:** 21 Desember 2026 (3-Engine LONG & SHORT + Keputusan Berbobot **60% TradingView + 20% Funding + 20% Berita/AI** `DECISION_ENGINE=tv_weighted` + Radar Kontinu 10-Menit `TV_CONTINUOUS_RADAR=on` + `RESEARCH_MODE=oak_single` Token Plan + Seluruh Komoditas Aktif Walt)  
+**Dokumen Perubahan Lengkap (Lama -> Baru & Audit Parameter):** [docs/PERUBAHAN_STRATEGI_60_20_20.md](docs/PERUBAHAN_STRATEGI_60_20_20.md)  
 **Platform Eksekusi:** Walt Perps Relay API (`walletbot.me`) via GitHub Actions Autonomous Runner  
-**AI Research Engine:** 4-Voter Multi-Vendor Swarm (`glm-5.2-fast-preview`, `glm-5.3-prime`, `minimax-m3`, `claude-haiku-5.5`) + CRO Meta-Aggregator `glm-5.3` + OAK Research Remote MCP Server (`oak_mcp_client.py`)  
+**Decision & Research Engine:** **60% TradingView Global Scanner & CLI `v0.42.0`** (`tv_signal_engine.py`) + **20% Funding** + **20% Berita/AI** (`RESEARCH_MODE=oak_single`, 1 panggilan/aset via DashScope Token Plan `deepseek-v4-flash-0731` / `qwen3.8-flash` + OAK Research Remote MCP `oak_mcp_client.py`; mode 4-Voter `swarm` tetap tersedia sebagai opsi fallback)  
 **Notifikasi:** Telegram Bot API (`notifier.py` → `TELEGRAM_CHAT_ID`)  
-**Target:** $100/bulan dari funding income untuk cover tagihan rutin  
+**Target:** $100/bulan (berdampingan dengan target realistis berbasis ekuitas `5%/bulan`)  
 
 ---
 
-## 1. Thesis Strategi
+## 1. Thesis Strategi (Arsitektur 3-Engine Terpadu)
 
-Memanfaatkan **funding rate ekstrem** pada platform perpetual futures Walt sebagai sumber pendapatan pasif (*passive yield*), dengan mengambil posisi di sisi yang **dibayar oleh pasar**:
+Walt Trading Bot berevolusi dari strategi *funding arbitrage* tunggal menjadi **sistem 3-Engine adaptif 2-arah (`LONG` & `SHORT`)** yang digerakkan oleh keputusan berbobot **60% Sinyal TradingView + 20% Funding + 20% Berita/AI (`DECISION_ENGINE=tv_weighted`)** serta dipantau kontinu setiap **10 menit** tanpa jeda tidur 12 jam (`TV_CONTINUOUS_RADAR=on`):
 
-- **SHORT** pada kontrak dengan funding rate positif tinggi (posisi Long membayar posisi Short)
-- **LONG** pada kontrak dengan funding rate negatif tinggi (posisi Short membayar posisi Long)
+1. **Engine 1 — Funding Rate Carry (`LONG` & `SHORT`, `ALLOW_ENGINE1_SHORT=true`):** Memanfaatkan funding rate ekstrem (`|funding_daily| >= 0.50%/hari`) dengan syarat ekonomi 24 jam (`expected_funding >= 1.5x biaya` dan `breakeven_hours <= 24 jam`).
+2. **Engine 2 — Quantitative Price Forecast (`LONG` & `SHORT`):** Menangkap mean-reversion/dip-buy & anti-squeeze exhaustion fade pada seluruh Crypto likuid (`all`, minus `MEMECOIN_BLACKLIST`), 17 Saham AS (`13:30–21:00 UTC`), dan **seluruh Komoditas aktif Walt** (24 jam Senin–Jumat).
+3. **Engine 3 — TradingView Multi-Timeframe Trend & Momentum (`TV_ENGINE3_ENABLED=on`, `LONG` & `SHORT`):** Mengikuti tren searah lintas timeframe (`4H + 1H + 15m`, ADX/DI, EMA20/EMA50, MACD, RSI anti-FOMO & anti-short-squeeze) di Crypto, Saham AS, dan Komoditas.
 
-Funding rate ekstrem mencerminkan ketidakseimbangan posisi pasar yang terlalu padat (*crowded positioning*). Bot bertindak sebagai *liquidity/counterparty provider* untuk sisi yang crowded tersebut, menerima aliran pembayaran funding reguler (per jam) dengan proteksi leverage rendah dan manajemen risiko dinamis.
-
-Risiko utama adalah pergerakan harga aset yang bergerak melawan arah posisi (*directional risk*), yang dimitigasi secara berlapis menggunakan leverage konservatif (1x–2x), filter sentimen AI Qwen, dan sistem *Risk Monitor* 4-lapis.
+Risiko arah (*directional risk*) dimitigasi melalui **7 lapis proteksi anti-margin-call**: leverage keras maks **2x**, cash buffer **15%**, floor jujur **$2.50**, ATR-capped SL (`1.5%–3.5%`) + konfirmasi SL wajib pasca-fill, **TV Trend-Break Profit Lock**, circuit breaker harian (`-3%` aktif di `STRATEGY_CONFIG_JSON`), peak drawdown guard (`15%`), dan kebijakan *off-hours hybrid*.
 
 ---
 
@@ -331,6 +331,24 @@ Evaluasi 18–26 Nov (28 trade terukur) menunjukkan **thesis dan eksekusi tidak 
 
 **Audit universe (read-only).** `python walt_bot.py universe_audit [--snapshot file.json]` (atau `tools/universe_audit.py`) membandingkan whitelist dengan kontrak funding terkuat, dan menandai aset whitelist yang volumenya sudah turun di bawah floor `$1 juta` (mis. MON `$526k` pada 27 Nov).
 
+### 6.6 Engine 3 TradingView Multi-Timeframe Trend (`TV_ENGINE3_ENABLED=on`), Keputusan 60/20/20, & Radar 10-Menit (`TV_CONTINUOUS_RADAR=on`)
+
+Mulai 21 Desember 2026 (PR #35, #36, #37), bot dilengkapi modul [tv_signal_engine.py](tv_signal_engine.py) dan installer resmi `HumInvLitterae/tradingview-cli` `v0.42.0` terverifikasi `SHA256SUMS` ([tools/install_tv_cli.py](tools/install_tv_cli.py)):
+
+- **Keputusan Berbobot 60/20/20 (`DECISION_ENGINE=tv_weighted`):**
+  `S_total = 0.60 * S_TV + 0.20 * S_Fund + 0.20 * S_News` (seluruh komponen dinormalisasi ke `[-1, +1]` searah posisi `LONG`/`SHORT`).
+  - `GO` (`1.0x–1.2x`): `S_total >= +0.35` dan `S_TV >= +0.15`.
+  - `HALF` (`0.5x`, dieksekusi hanya bila `>= floor $2.50`): `S_total >= +0.18` dan `S_TV >= +0.05` (atau turun dari `GO` bila konsensus berita `SPLIT`/`CONFLICT`).
+  - **4 Hard Veto (`SKIP`):** (1) Saham AS `days_to_earnings <= 7` atau tanpa riset segar E3; (2) `P5_risk_catalysts >= 0.70`; (3) Counter-trend keras TV 1H (`S_TV <= -0.45` atau `ADX >= 35` melawan arah); (4) Berita sangat buruk (`S_News <= -0.55`) saat `S_TV < +0.45`.
+- **Engine 3 Multi-Timeframe (`LONG` & `SHORT` lintas Crypto, Saham AS, & Seluruh Komoditas Aktif Walt):**
+  - `TV3_MTF_TREND_LONG`: `MA 4H >= +0.30`, `MA 1H >= +0.40`, `Close > EMA20 > EMA50`, `ADX >= 22`, `+DI > -DI`, `MACD > Signal`, `Rating 15m >= +0.15`, `42 <= RSI <= 68` (anti-FOMO).
+  - `TV3_MTF_TREND_SHORT`: cermin negatif dengan `32 <= RSI <= 58` (anti-short-squeeze).
+  - Risiko Engine 3: `ATR_1H / Close >= 0.60%`, `adverse_funding <= 0.15%/hari`, `net_edge >= +0.18%`, `SL = clamp(1.1 * ATR_24h, 1.5%, 3.5%)`, `TP = max(2.2%, 1.6 * SL)`, `max_hold_hours = 36h`.
+- **Radar Kontinu 10-Menit Zero-Wait (`TV_CONTINUOUS_RADAR=on`):** Berjalan di dalam `risk-monitor.yml` (baik di `<55m` maupun saat `GEAR_0_IDLE`, cooldown `8 menit`, lock tunggal `walt-trading-account`, `0` rotasi OAuth ekstra, `0` spam Telegram saat `0` eksekusi, dengan `RESEARCH_MODE=oak_single` tersinkron).
+- **TV Trend-Break Profit Lock:** Posisi dengan profit harga `>= +0.75%` otomatis mengunci SL di `+0.30%` ketika `rec_ma_1h` TradingView berbalik arah (`<= -0.20` LONG / `>= +0.20` SHORT).
+- **Update Engine 2B Saham AS & Komoditas Aktif Walt (PR #29):** Engine 2B Saham AS (`ALLOW_STOCK_ENGINE2_SHORT=true`) dan Engine 2 Komoditas (`COMMODITY_FORECAST_ENGINE=on`, mencakup seluruh komoditas aktif Walt) kini mendukung **LONG Dip-Buy & SHORT Anti-Squeeze Exhaustion Fade** (`z >= +2.0`, `RSI >= 70`, konfirmasi rejection/exhaustion, `bull_pressure < 65`).
+- **Update Engine 1 SHORT (Desember 2026):** `ALLOW_ENGINE1_SHORT=true` diaktifkan kembali di produksi karena kini dilindungi oleh bobot **60% Sinyal TradingView** yang memblokir *counter-trend short*.
+
 ---
 
 Sistem beroperasi 100% secara otonom di cloud GitHub Actions runners dengan nol biaya server:
@@ -435,8 +453,11 @@ Sistem beroperasi dengan arsitektur hibrida: cron internal GitHub Actions diduku
 
 ## 9. Ringkasan File & Komponen Terkait
 
-- [`walt_bot.py`](file:///walt_bot.py) — Core bot orchestrator (Gear 0–3, US stock hours UTC, Engine 1 + Engine 2 Crypto Price Forecast, 4-layer risk monitor & Time-Stop, order size clamping).
-- [`price_forecast.py`](file:///price_forecast.py) — Mesin Crypto Engine 2 (*Mean-Reversion Fade* `V4_1H_EXTREME_FADE` 1H & `V5_4H_REJ_COMFORT` 4H berbasis *Market Gravity Rejection* + ATR SL/TP & filter *adverse funding*).
+- [`walt_bot.py`](walt_bot.py) — Core bot orchestrator (3-Engine: Funding Carry + Price Forecast + TradingView MTF Trend, 60/20/20 weighted decision, Radar 10-Menit, 7-layer anti-margin-call risk monitor & TV Trend-Break Profit Lock).
+- [`tv_signal_engine.py`](tv_signal_engine.py) — Mesin TradingView Global Scanner (`/global/scan`), wrapper `tv` CLI `v0.42.0`, Engine 3 MTF Trend (`LONG` & `SHORT`), evaluator keputusan berbobot **60/20/20**, dan `should_tv_trend_break_profit_lock()`.
+- [`tools/install_tv_cli.py`](tools/install_tv_cli.py) — Installer otomatis binary resmi `HumInvLitterae/tradingview-cli` `v0.42.0` dengan verifikasi checksum `SHA256SUMS`.
+- [`docs/PERUBAHAN_STRATEGI_60_20_20.md`](docs/PERUBAHAN_STRATEGI_60_20_20.md) — Dokumen lengkap evolusi strategi lama ke baru (60/20/20 + 3-Engine + Radar 10-Menit) serta audit parameter aktif vs. dorman.
+- [`price_forecast.py`](price_forecast.py) — Mesin Engine 2 (*Mean-Reversion Fade* Crypto `V4`/`V5`, Saham AS `S1`/`S2` LONG & SHORT anti-squeeze, dan seluruh Komoditas aktif Walt `C1`/`C2` LONG & SHORT).
 - [`token_manager.py`](file:///token_manager.py) — Otomasi refresh OAuth token Walt dan sinkronisasi secret GitHub via PyNaCl.
 - [`oak_mcp_client.py`](file:///oak_mcp_client.py) — Klien Streamable HTTP OAK Research MCP (`https://oakresearch.io/api/mcp`) + auto-rotate refresh token ke `.env` & GitHub Secrets.
 - [`setup_oak_oauth.py`](file:///setup_oak_oauth.py) — Skrip interaktif otentikasi awal OAuth 2.1 PKCE OAK Research MCP.
