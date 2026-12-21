@@ -5,7 +5,9 @@
 [![Python 3.14](https://img.shields.io/badge/Python-3.14-green.svg)](https://python.org)
 [![Zero-Cost Infrastructure](https://img.shields.io/badge/Infra%20Cost-%240%20(Free%20Tier)-brightgreen.svg)](#-biaya-infrastruktur-100-zero-cost)
 
-Autonomous delta-neutral & directional funding rate arbitrage trading system untuk platform **Walt Perps** (`walletbot.me`). Ditenagai oleh **4-Voter Multi-Vendor AI Research Swarm (GLM-5.3 + MiniMax M3 + Claude Haiku 5.5)**, **OAK Research MCP Intelligence**, **Google Cloud Scheduler Precision Bridge**, sistem **Risk Monitor 4-Lapis**, serta pelaporan *real-time* ke **Telegram** dan **Google Sheets** (termasuk pengumpulan dataset SFT ke tab `Data Training`).
+Autonomous multi-engine trading & funding arbitrage system untuk platform **Walt Perps** (`walletbot.me`). Ditenagai oleh **3 Engine (Funding Carry + Quantitative Forecast + TradingView MTF Trend LONG & SHORT)**, **Keputusan Berbobot 60% TradingView + 20% Funding + 20% Berita/AI (`DECISION_ENGINE=tv_weighted`)**, **Radar Kontinu 10-Menit Zero-Wait**, **OAK Research MCP (`RESEARCH_MODE=oak_single`)**, **Google Cloud Scheduler Precision Bridge**, sistem **Risk Monitor & TV Trend-Break Profit Lock**, serta pelaporan *real-time* ke **Telegram** dan **Google Sheets**.
+
+> **Dokumen Evolusi Strategi Terbaru:** Baca rincian lengkap perubahan dari strategi lama ke strategi baru 60/20/20 + audit parameter di [docs/PERUBAHAN_STRATEGI_60_20_20.md](docs/PERUBAHAN_STRATEGI_60_20_20.md) dan spesifikasi lengkap di [STRATEGY.md](STRATEGY.md).
 
 ---
 
