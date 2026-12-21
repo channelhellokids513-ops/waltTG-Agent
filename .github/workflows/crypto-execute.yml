@@ -93,10 +93,14 @@ jobs:
           STOCK_FORECAST_ENGINE: ${{ vars.STOCK_FORECAST_ENGINE || 'on' }}
           DYNAMIC_SL_MODE: ${{ vars.DYNAMIC_SL_MODE || 'atr' }}
           RESEARCH_MODE: ${{ vars.RESEARCH_MODE || 'swarm' }}
+          DECISION_ENGINE: ${{ vars.DECISION_ENGINE || 'tv_weighted' }}
+          TV_CONTINUOUS_RADAR: ${{ vars.TV_CONTINUOUS_RADAR || 'on' }}
+          TV_ENGINE3_ENABLED: ${{ vars.TV_ENGINE3_ENABLED || 'on' }}
           WALT_STATE_WARM: ${{ steps.state_probe.outputs.warm }}
         run: |
           mkdir -p logs
           set -o pipefail
+          python tools/install_tv_cli.py --soft
           python walt_bot.py crypto_execute
 
       - name: Exclude open_snapshot.json from non-monitor cache

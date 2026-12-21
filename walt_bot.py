@@ -2107,8 +2107,47 @@ def _grav_amplify_decision(
 def decide_go_nogo(
     opp: Opportunity,
     research: Optional[Research],
+    tv_snapshot: Optional[Any] = None,
 ) -> tuple[Literal["GO", "HALF", "SKIP"], str, float]:
-    """Verdict utama dari riset AI, lalu dikuatkan (bukan diputuskan ulang) oleh Market Gravity."""
+    """Verdict utama: 60% Sinyal TradingView + 20% Funding + 20% Berita bila `tv_snapshot` tersedia
+    (mode `tv_weighted`/`tradingview`), atau fallback ke riset AI legacy bila `tv_snapshot=None`/`ai`.
+    Tetap menegakkan seluruh gerbang keras (whitelist, blacklist, Engine 1 min funding/SHORT, Earnings H-7, P5)
+    lalu dikuatkan oleh Market Gravity.
+    """
+    if tv_snapshot is not None:
+        try:
+            import tv_signal_engine as _tv
+
+            mode = _tv.get_decision_engine_mode()
+            if mode in ("tv_weighted", "tradingview"):
+                is_forecast = getattr(opp, "signal_source", "funding") == "price_forecast"
+                if not is_forecast and abs(opp.funding_daily) < MIN_FUNDING_DAILY:
+                    return "SKIP", "funding kurang (<0.5%/hari)", 0.0
+                if not is_forecast and opp.side == "short" and not allow_engine1_short():
+                    return (
+                        "SKIP",
+                        "leg SHORT Engine 1 nonaktif (aktifkan lewat ALLOW_ENGINE1_SHORT=true)",
+                        0.0,
+                    )
+                if not is_forecast and opp.base_asset not in ALLOWED_ASSETS:
+                    return "SKIP", f"aset {opp.base_asset} tidak masuk whitelist", 0.0
+                if is_forecast and opp.base_asset in MEMECOIN_BLACKLIST:
+                    return "SKIP", f"aset {opp.base_asset} masuk blacklist memecoin", 0.0
+                if is_forecast and opp.base_asset in ALLOWED_STOCKS and opp.side == "short" and not is_stock_forecast_short_enabled():
+                    return "SKIP", "Engine 2B Saham AS SHORT dinonaktifkan (aktifkan lewat ALLOW_STOCK_ENGINE2_SHORT=true)", 0.0
+
+                verdict, reason, mult = _tv.evaluate_weighted_60_20_20_decision(
+                    opp,
+                    research,
+                    tv_snapshot,
+                    is_us_stock=(opp.base_asset in ALLOWED_STOCKS),
+                    max_p5_risk=MAX_P5_RISK,
+                    mode=mode,
+                )
+                return _grav_amplify_decision(opp, verdict, reason, mult)
+        except Exception as exc:
+            log.warning(f"TV 60/20/20 evaluator fallback ke AI untuk {opp.base_asset}: {type(exc).__name__}: {exc}")
+
     verdict, reason, mult = _decide_go_nogo_ai(opp, research)
     return _grav_amplify_decision(opp, verdict, reason, mult)
 
@@ -3857,6 +3896,7 @@ def evaluate_and_apply_position_risk(
     pos: Position,
     current_funding_daily: float,
     now_utc: Optional[datetime] = None,
+    tv_snapshot: Optional[Any] = None,
 ) -> Optional[dict]:
     """
     Evaluasi 4 Lapis Risiko Terpadu + Kebijakan Off-Hours + Engine 2 Time-Stop & Eksekusi Atomik Tunggal:
@@ -4043,6 +4083,29 @@ def evaluate_and_apply_position_risk(
         ):
             candidate_sl = early_sl
             sl_reason = f"Off-Hours Early Lock +0.25% ({off_hours_policy.get('session')})"
+
+    # F. Kandidat TV Trend-Break Early Profit Lock (+0.30% saat profit >= +0.75% & MA 1h TV berbalik)
+    if tv_snapshot is not None and pos.entry_price > 0:
+        try:
+            import tv_signal_engine as _tv
+
+            if _tv.should_tv_trend_break_profit_lock(pos.side, pos.profit_pct_price, tv_snapshot):
+                tv_lock_sl = round_price(
+                    pos.entry_price * (1.0030 if pos.side == "long" else 0.9970)
+                )
+                tv_valid_side = (
+                    (pos.side == "long" and tv_lock_sl < pos.current_price)
+                    or (pos.side == "short" and tv_lock_sl > pos.current_price)
+                )
+                if (
+                    tv_valid_side
+                    and _sl_is_better(pos.side, tv_lock_sl, candidate_sl)
+                    and _sl_is_improvement(pos, tv_lock_sl)
+                ):
+                    candidate_sl = tv_lock_sl
+                    sl_reason = "TV Trend-Break Profit Lock +0.30% (MA1h flip)"
+        except Exception as exc:
+            log.debug(f"TV profit-lock check dilewati untuk {pos.base_asset}: {exc}")
 
     # Pastikan candidate_sl adalah improvement nyata dibanding pos.sl saat ini
     final_sl = candidate_sl if (candidate_sl is not None and _sl_is_improvement(pos, candidate_sl)) else None
@@ -5624,6 +5687,62 @@ def _maybe_run_adaptive_executions(
     # Pengecekan tercepat 60m (toleransi 55m), atau 45m khusus jika baru saja benar-benar tutup TP profit
     min_wait = 45.0 if recent_tp_closed else 55.0
     if elapsed_market_min < min_wait and elapsed_crypto_min < min_wait:
+        # 10-Minute Zero-Wait Continuous TradingView Radar (tanpa menunggu 55m..12h saat sinyal muncul)
+        try:
+            import tv_signal_engine as _tv
+
+            if _tv.is_tv_continuous_radar_enabled() and isinstance(client, WaltClient):
+                last_radar_ts = float(state.get("last_tv_radar_ts", 0.0) or 0.0)
+                if (now - last_radar_ts) / 60.0 >= 8.0:
+                    state["last_tv_radar_ts"] = now
+                    _save_execution_regime(state, regime_path=regime_path)
+                    if not contracts_by_id:
+                        c_data = client.list_contracts()
+                        for c in c_data.get("contracts", []):
+                            contracts_by_id[c["contract_id"]] = c
+                    all_c = list(contracts_by_id.values())
+                    if all_c:
+                        now_dt = datetime.now(timezone.utc)
+                        us_open, _ = is_us_stock_market_open_utc(now_utc=now_dt)
+                        comm_open = classify_asset_market_session("XAU", now_utc=now_dt)[0] == "OPEN"
+                        c_sigs = _tv.scan_tv_trend_opportunities(
+                            all_c,
+                            allow_stocks=False,
+                            allow_commodities=False,
+                            allow_crypto=True,
+                            min_vol_24h=MIN_VOL_24H,
+                            max_signals=3,
+                            allowed_stocks=ALLOWED_STOCKS,
+                            commodity_checker=is_commodity_asset,
+                            blacklist=MEMECOIN_BLACKLIST,
+                        )
+                        m_sigs = _tv.scan_tv_trend_opportunities(
+                            all_c,
+                            allow_stocks=us_open,
+                            allow_commodities=comm_open,
+                            allow_crypto=False,
+                            min_vol_24h=MIN_VOL_24H,
+                            max_signals=3,
+                            allowed_stocks=ALLOWED_STOCKS,
+                            commodity_checker=is_commodity_asset,
+                            blacklist=MEMECOIN_BLACKLIST,
+                        )
+                        radar_actions: list[dict] = []
+                        dry_run_r = os.getenv("DRY_RUN", "false").lower() == "true"
+                        if c_sigs:
+                            log.info(f"📡 [TV RADAR 10m] {len(c_sigs)} sinyal Crypto terdeteksi — memicu crypto_execute...")
+                            c_res = crypto_execute(client, dry_run=dry_run_r, radar_trigger=True)
+                            cnt = len([e for e in c_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
+                            radar_actions.append({"asset": "CRYPTO_UNIVERSE", "action": "TV_RADAR_CRYPTO", "detail": f"{len(c_sigs)} sig -> {cnt} opened"})
+                        if m_sigs:
+                            log.info(f"📡 [TV RADAR 10m] {len(m_sigs)} sinyal Market/Komoditas terdeteksi — memicu market_execute...")
+                            m_res = market_execute(client, dry_run=dry_run_r, radar_trigger=True)
+                            cnt = len([e for e in m_res.get("executions", []) if e.get("verdict") in ("EXECUTED", "DRY_RUN")])
+                            radar_actions.append({"asset": "MARKET_UNIVERSE", "action": "TV_RADAR_MARKET", "detail": f"{len(m_sigs)} sig -> {cnt} opened"})
+                        if radar_actions:
+                            return radar_actions
+        except Exception as exc:
+            log.warning(f"TV 10m Radar dilewati: {type(exc).__name__}: {exc}")
         return []
 
     # Ambil daftar kontrak jika belum ada untuk mengevaluasi peluang funding terkini
@@ -6560,6 +6679,15 @@ def scan_with_research(
         # agar aset di luar top-N tidak diriset ulang tak terbatas per siklus (biaya LLM + latensi).
         otf_research_calls = 0
         max_otf_calls = len(raw_opps) if full_research_gear3 else (max_slots * 2)
+        tv_snapshots: dict[str, Any] = {}
+        if isinstance(client, WaltClient) and raw_opps:
+            try:
+                import tv_signal_engine as _tv
+
+                if _tv.get_decision_engine_mode() != "ai":
+                    tv_snapshots = _tv.fetch_tv_snapshots([o.base_asset for o in raw_opps])
+            except Exception as exc:
+                log.warning(f"TradingView batch snapshot scan_with_research dilewati: {type(exc).__name__}: {exc}")
         for opp_idx, opp in enumerate(raw_opps):
             if active_slot_count >= max_slots:
                 log.info(f"  Slot maksimal tercapai ({active_slot_count}/{max_slots}), hentikan alokasi.")
@@ -6605,7 +6733,7 @@ def scan_with_research(
                         record_input_failure("input.riset_error", f"{asset}:{type(e).__name__}")
                         log.warning(f"  ✗ research {asset} failed: {e}")
             research = researches.get(asset)
-            verdict, reason, mult = decide_go_nogo(opp, research)
+            verdict, reason, mult = decide_go_nogo(opp, research, tv_snapshot=tv_snapshots.get(opp.base_asset))
 
             if verdict in ("GO", "HALF") and mult > 0:
                 if opp.contract_id in existing_contracts:
@@ -6875,6 +7003,7 @@ def market_execute(
     universe: Optional[set[str]] = None,
     title: str = "🚀 Walt Market Execute",
     now_utc: Optional[datetime] = None,
+    radar_trigger: bool = False,
 ) -> dict:
     """Eksekusi posisi baru dengan Dynamic TP/SL.
     
@@ -6947,6 +7076,30 @@ def market_execute(
                 if fc_comm_opps:
                     opps.extend(fc_comm_opps)
 
+    # Engine 3 (TradingView Multi-Timeframe Trend & Momentum LONG/SHORT) — hanya pada WaltClient live
+    if isinstance(client, WaltClient):
+        try:
+            import tv_signal_engine as _tv
+
+            if _tv.is_tv_engine3_enabled():
+                comm_open_e3 = classify_asset_market_session("XAU", now_utc=now_utc)[0] == "OPEN"
+                e3_raw = _tv.scan_tv_trend_opportunities(
+                    contracts_data["contracts"],
+                    exclude_assets={o.base_asset for o in opps},
+                    allow_stocks=(category_key == "market" and us_stocks_open and bool(target_universe & ALLOWED_STOCKS)),
+                    allow_commodities=(category_key == "market" and comm_open_e3 and (universe is None or any(is_commodity_asset(a) for a in target_universe))),
+                    allow_crypto=(category_key == "crypto"),
+                    min_vol_24h=MIN_VOL_24H,
+                    max_signals=4,
+                    allowed_stocks=ALLOWED_STOCKS,
+                    commodity_checker=is_commodity_asset,
+                    blacklist=MEMECOIN_BLACKLIST,
+                )
+                if e3_raw:
+                    opps.extend(_convert_forecast_dicts_to_opps(e3_raw, f"ENGINE 3 TV {category_key.upper()}"))
+        except Exception as exc:
+            log.warning(f"Engine 3 TradingView scan dilewati: {type(exc).__name__}: {exc}")
+
     if len(opps) > 1:
         opps = _rank_combined_opportunities(opps)
 
@@ -6958,7 +7111,7 @@ def market_execute(
     # GEAR 0 Idle Cap:
     # - market: maks 2x selama jam operasional Saham AS (13:30-21:00 UTC)
     # - crypto: maks 2x sehari (tiap 12 jam)
-    if gear_label.startswith("GEAR_0"):
+    if gear_label.startswith("GEAR_0") and not radar_trigger:
         allow_g0, g0_elapsed_min = _should_run_gear0_cycle(category_key, now_utc=now_utc)
         if not allow_g0:
             log.info(
@@ -7140,6 +7293,17 @@ def market_execute(
                     record_input_failure("input.riset_error", f"{opp.base_asset}:{type(e).__name__}")
                     log.warning(f"research {opp.base_asset}: {e}")
 
+    # Prefetch 1 batch TradingView snapshots untuk seluruh kandidat (535ms, 0 LLM token)
+    tv_snapshots: dict[str, Any] = {}
+    if isinstance(client, WaltClient) and opps:
+        try:
+            import tv_signal_engine as _tv
+
+            if _tv.get_decision_engine_mode() != "ai":
+                tv_snapshots = _tv.fetch_tv_snapshots([o.base_asset for o in opps])
+        except Exception as exc:
+            log.warning(f"TradingView batch snapshot dilewati: {type(exc).__name__}: {exc}")
+
     # Decide + execute
     executions = []
     deployed = 0.0
@@ -7166,7 +7330,7 @@ def market_execute(
         if deployed >= target_deploy or (available - deployed) < 3.0:
             break
         research = researches.get(opp.base_asset)
-        verdict, reason, mult = decide_go_nogo(opp, research)
+        verdict, reason, mult = decide_go_nogo(opp, research, tv_snapshot=tv_snapshots.get(opp.base_asset))
         if verdict == "SKIP" or mult <= 0:
             log.info(f"  SKIP {opp.base_asset}: {reason}")
             executions.append({
@@ -7390,7 +7554,8 @@ def market_execute(
         for e in skipped_list[:5]:
             msg_lines.append(f"• {e['asset']}: {md_escape(e['reason'])}")
 
-    send_telegram("\n".join(msg_lines))
+    if not radar_trigger or executed_list or any(e.get("verdict") == "DRY_RUN" for e in executions):
+        send_telegram("\n".join(msg_lines))
 
     # Logging eksekusi ke Google Sheet / CSV
     try:
@@ -7444,13 +7609,14 @@ def market_execute(
     return result_payload
 
 
-def crypto_execute(client: WaltClient, dry_run: bool = False) -> dict:
+def crypto_execute(client: WaltClient, dry_run: bool = False, radar_trigger: bool = False) -> dict:
     """Eksekusi posisi crypto bluechip (BTC, ETH, SOL) dengan Dynamic TP/SL."""
     return market_execute(
         client=client,
         dry_run=dry_run,
         universe=ALLOWED_CRYPTO,
         title="⚡ Walt Crypto Execute (Bluechip)",
+        radar_trigger=radar_trigger,
     )
 
 

@@ -30,3 +30,5 @@ Antigravity_prompt_archive_*.md
 MG_SOURCE_EXCERPTS.md
 order_plan_*.json
 order_plan_*.csv
+
+.tv_cache/

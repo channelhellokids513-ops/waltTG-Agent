@@ -238,6 +238,12 @@ def _fetch_yahoo_candles(asset: str, interval: str = "1h", limit: int = 48) -> l
         if index < len(volumes) and volumes[index] is not None:
             candle["v"] = float(volumes[index])
         candles.append(candle)
+    if not candles:
+        try:
+            import tv_signal_engine
+            return tv_signal_engine.fetch_tv_cli_bars(sym_u, interval=interval, limit=limit)
+        except Exception as exc:
+            return []
     return candles[-limit:]
 
 
