@@ -139,3 +139,107 @@ def test_decide_go_nogo_backward_compatible_when_tv_snapshot_none_and_uses_60_20
     monkeypatch.setattr(walt_bot, "_grav_amplify_decision", lambda o, v, r, m: (v, r, m))
     verdict, reason, mult = walt_bot.decide_go_nogo(opp, {"news_score": .2}, _snap())
     assert verdict == "GO" and "TV60/F20/N20" in reason and mult >= 1
+
+
+def _research(**kw):
+    values = dict(ticker="BTC", days_to_earnings=None, news_sentiment="neutral",
+                  narrative="", confidence=.8, fetched_at="2026-12-21T00:00:00Z",
+                  consensus="STRONG", vendor_alignment="aligned",
+                  overall_consensus_level="STRONG", final_score=0.0)
+    values.update(kw)
+    return walt_bot.Research(**values)
+
+
+def _tv_opp(base_asset, side, funding_daily):
+    return walt_bot.Opportunity(contract_id=1, base_asset=base_asset, funding_daily=funding_daily,
+                                volume_24h=2_000_000, max_leverage=2, side=side,
+                                signal_source="price_forecast")
+
+
+def test_scan_tv_trend_opportunities_walt_live_schema_dedup_and_commodity_checker():
+    long = _snap(asset="BTC", rec_ma_4h=.5, rec_ma_1h=.5, close=100, atr_1h=.8,
+                 adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99, ema50_1h=98,
+                 macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55)
+    short = _snap(asset="ETH", rec_ma_4h=-.5, rec_ma_1h=-.5, close=97, atr_1h=.8,
+                  adx_1h=25, plus_di_1h=10, minus_di_1h=30, ema20_1h=98, ema50_1h=99,
+                  macd_1h=-2, macd_signal_1h=-1, rec_all_15m=-.2, rsi_1h=45)
+    long_xau = _snap(asset="XAU", rec_ma_4h=.5, rec_ma_1h=.5, close=100, atr_1h=.8,
+                     adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99, ema50_1h=98,
+                     macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55)
+    long_sol = _snap(asset="SOL", volume=2_000_000, rec_ma_4h=.5, rec_ma_1h=.5, close=100,
+                     atr_1h=.8, adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99,
+                     ema50_1h=98, macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55)
+    long_nvda = _snap(asset="NVDA", rec_ma_4h=.5, rec_ma_1h=.5, close=100, atr_1h=.8,
+                      adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99, ema50_1h=98,
+                      macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55)
+    contracts = [
+        {"contract_id": 101, "base_asset": "BTC", "volume_24h_usd": 500_000_000,
+         "funding_rate_hourly": .00001, "max_leverage": 5},
+        {"contract_id": 102, "base_asset": "btc", "volume_24h_usd": 900_000_000,
+         "funding_rate_hourly": .00001, "max_leverage": 10},
+        {"contract_id": 103, "base_asset": "ETH", "volume_24h_usd": 400_000_000,
+         "funding_rate_hourly": -.00002, "max_leverage": 5},
+        {"contract_id": 104, "base_asset": "XAU", "volume_24h_usd": 300_000_000,
+         "funding_rate_hourly": .00005, "max_leverage": 3},
+        {"contract_id": 105, "base_asset": "SOL", "max_leverage": 2},
+        {"contract_id": 106, "base_asset": "NVDA", "volume_24h_usd": 250_000_000,
+         "max_leverage": 2},
+    ]
+    results = tv.scan_tv_trend_opportunities(
+        contracts,
+        snapshots={"BTC": long, "ETH": short, "XAU": long_xau, "SOL": long_sol, "NVDA": long_nvda},
+        commodity_checker=walt_bot.is_commodity_asset,
+        allowed_stocks=walt_bot.ALLOWED_STOCKS,
+        max_signals=10,
+    )
+    by_asset = {r["asset"].upper(): r for r in results}
+    assert set(by_asset) == {"BTC", "ETH", "XAU", "SOL", "NVDA"}
+    # dedupe base_asset (case-insensitive) memilih kontrak dengan volume terbesar
+    assert by_asset["BTC"]["contract_id"] == 102
+    assert by_asset["BTC"]["volume_24h"] == 900_000_000
+    assert by_asset["BTC"]["side"] == "long" and by_asset["ETH"]["side"] == "short"
+    # funding_rate_hourly dikonversi menjadi funding_daily (*24)
+    assert by_asset["BTC"]["funding_daily"] == pytest.approx(.00001 * 24)
+    assert by_asset["ETH"]["funding_daily"] == pytest.approx(-.00002 * 24)
+    # XAU terdeteksi komoditas (tanpa field asset_class) via _COMMODITIES + commodity_checker
+    assert by_asset["XAU"]["side"] == "long"
+    # volume kontrak 0 fallback ke snapshot.volume sebelum filter min_vol_24h
+    assert by_asset["SOL"]["volume_24h"] == 2_000_000
+    # NVDA terdeteksi saham via allowed_stocks
+    assert by_asset["NVDA"]["side"] == "long"
+
+
+def test_decide_go_nogo_with_research_object_short_bearish_go(monkeypatch):
+    monkeypatch.setenv("DECISION_ENGINE", "tv_weighted")
+    monkeypatch.setattr(walt_bot, "_grav_amplify_decision", lambda o, v, r, m: (v, r, m))
+    opp = _tv_opp("BTC", "short", .005)
+    research = _research(news_sentiment="bearish", final_score=-.6, ticker="BTC")
+    verdict, reason, mult = walt_bot.decide_go_nogo(opp, research, _snap(rec_all_1h=-.6))
+    assert verdict == "GO"
+
+
+def test_decide_go_nogo_with_research_object_short_bullish_capped(monkeypatch):
+    monkeypatch.setenv("DECISION_ENGINE", "tv_weighted")
+    monkeypatch.setattr(walt_bot, "_grav_amplify_decision", lambda o, v, r, m: (v, r, m))
+    opp = _tv_opp("BTC", "short", .005)
+    research = _research(news_sentiment="bullish", final_score=.7, ticker="BTC")
+    verdict, _, mult = walt_bot.decide_go_nogo(opp, research, _snap(rec_all_1h=-.6))
+    assert verdict in ("HALF", "SKIP")
+    assert mult <= .5
+
+
+def test_decide_go_nogo_with_research_object_p5_high_skip(monkeypatch):
+    monkeypatch.setenv("DECISION_ENGINE", "tv_weighted")
+    opp = _tv_opp("BTC", "long", -.005)
+    research = _research(news_sentiment="neutral", ticker="BTC",
+                         p1_to_p7_scores={"P5_risk_catalysts": .75})
+    verdict, _, _ = walt_bot.decide_go_nogo(opp, research, _snap())
+    assert verdict == "SKIP"
+
+
+def test_decide_go_nogo_us_stock_requires_fresh_research(monkeypatch):
+    monkeypatch.setenv("DECISION_ENGINE", "tv_weighted")
+    opp = _tv_opp("NVDA", "long", -.005)
+    assert walt_bot.decide_go_nogo(opp, None, _snap())[0] == "SKIP"
+    stale = _research(news_sentiment="unknown", consensus="NO_DATA", ticker="NVDA")
+    assert walt_bot.decide_go_nogo(opp, stale, _snap())[0] == "SKIP"
