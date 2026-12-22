@@ -6360,6 +6360,7 @@ def format_summary_telegram(
     summary: dict,
     researches: dict[str, Research],
     executions: Optional[list[dict]] = None,
+    tv_snapshots: Optional[dict[str, Any]] = None,
 ) -> str:
     """Format summary jadi Telegram-ready markdown dengan status eksekusi riil."""
     lines = []
@@ -6428,7 +6429,9 @@ def format_summary_telegram(
             max_hold_hours=float(opp.get("max_hold_hours") or 0.0),
             grav_bull_pressure=opp.get("grav_bull_pressure"),
         )
-        verdict, reason, mult = decide_go_nogo(pseudo_opp, research)  # type: ignore
+        verdict, reason, mult = decide_go_nogo(
+            pseudo_opp, research, tv_snapshot=(tv_snapshots or {}).get(asset)
+        )  # type: ignore
 
         # Cek execution status jika ada
         ex = next((e for e in (executions or []) if e.get("asset") == asset), None)
@@ -6943,7 +6946,7 @@ def scan_with_research(
             log.warning(f"Logging execution to sheet failed: {e}")
 
     # Format & send Telegram
-    msg = format_summary_telegram(summary, researches, executions=executions)
+    msg = format_summary_telegram(summary, researches, executions=executions, tv_snapshots=tv_snapshots)
     sent = send_telegram(msg)
     log.info(f"Telegram sent: {sent}")
 
@@ -6983,7 +6986,7 @@ def scan_with_research(
                 max_hold_hours=float(opp.get("max_hold_hours") or 0.0),
                 grav_bull_pressure=opp.get("grav_bull_pressure"),
             )
-            v_str, r_str, _ = decide_go_nogo(pseudo, res_obj)
+            v_str, r_str, _ = decide_go_nogo(pseudo, res_obj, tv_snapshot=tv_snapshots.get(asset))
             sample = build_training_sample(
                 timestamp_utc=ts_scan,
                 asset=asset,
