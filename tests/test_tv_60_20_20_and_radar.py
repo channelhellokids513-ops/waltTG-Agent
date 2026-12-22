@@ -243,3 +243,41 @@ def test_decide_go_nogo_us_stock_requires_fresh_research(monkeypatch):
     assert walt_bot.decide_go_nogo(opp, None, _snap())[0] == "SKIP"
     stale = _research(news_sentiment="unknown", consensus="NO_DATA", ticker="NVDA")
     assert walt_bot.decide_go_nogo(opp, stale, _snap())[0] == "SKIP"
+
+
+def test_format_summary_telegram_uses_tv_snapshot_60_20_20(monkeypatch):
+    monkeypatch.setenv("DECISION_ENGINE", "tv_weighted")
+    summary = {
+        "ts": "2026-12-22T01:00:00+00:00",
+        "balance": [{"balance_available": "19.78", "currency": "USDC"}],
+        "positions_count": 0,
+        "funding_earned": 0.0,
+        "target": 100.0,
+        "progress_pct": 0.0,
+        "top_opportunities": [
+            {
+                "asset": "BTC",
+                "side": "long",
+                "funding_daily_pct": -0.8,
+                "price": 90000.0,
+                "signal_source": "funding",
+            }
+        ],
+    }
+    res = walt_bot.Research(
+        ticker="BTC",
+        days_to_earnings=None,
+        news_sentiment="bullish",
+        narrative="Bullish flow",
+        confidence=0.8,
+        fetched_at="2026-12-22T00:55:00+00:00",
+        consensus="STRONG",
+        final_score=0.5,
+    )
+    msg = walt_bot.format_summary_telegram(
+        summary,
+        {"BTC": res},
+        executions=[],
+        tv_snapshots={"BTC": _snap(asset="BTC", rec_all_1h=0.75)},
+    )
+    assert "TV60/F20/N20" in msg
