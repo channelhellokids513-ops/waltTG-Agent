@@ -6429,8 +6429,11 @@ def format_summary_telegram(
             max_hold_hours=float(opp.get("max_hold_hours") or 0.0),
             grav_bull_pressure=opp.get("grav_bull_pressure"),
         )
-        verdict, reason, mult = decide_go_nogo(
-            pseudo_opp, research, tv_snapshot=(tv_snapshots or {}).get(asset)
+        tv_snap = (tv_snapshots or {}).get(asset)
+        verdict, reason, mult = (
+            decide_go_nogo(pseudo_opp, research, tv_snapshot=tv_snap)
+            if tv_snap is not None
+            else decide_go_nogo(pseudo_opp, research)
         )  # type: ignore
 
         # Cek execution status jika ada
@@ -6986,7 +6989,12 @@ def scan_with_research(
                 max_hold_hours=float(opp.get("max_hold_hours") or 0.0),
                 grav_bull_pressure=opp.get("grav_bull_pressure"),
             )
-            v_str, r_str, _ = decide_go_nogo(pseudo, res_obj, tv_snapshot=tv_snapshots.get(asset))
+            tv_snap_tr = tv_snapshots.get(asset) if tv_snapshots else None
+            v_str, r_str, _ = (
+                decide_go_nogo(pseudo, res_obj, tv_snapshot=tv_snap_tr)
+                if tv_snap_tr is not None
+                else decide_go_nogo(pseudo, res_obj)
+            )
             sample = build_training_sample(
                 timestamp_utc=ts_scan,
                 asset=asset,
