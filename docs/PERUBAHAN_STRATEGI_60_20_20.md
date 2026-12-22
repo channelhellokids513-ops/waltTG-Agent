@@ -1,7 +1,8 @@
 # Evolusi Strategi Walt: 3 Engine + 60/20/20
 
-**Tanggal:** 21 Desember 2026  
-**Ruang lingkup:** dokumentasi perubahan strategi Walt
+**Tanggal:** 22 Desember 2026 (commit e162725, main branch)  
+**Ruang lingkup:** dokumentasi perubahan strategi Walt  
+**Status:** Strategi aktif di produksi (PR #35–#39 terintegrasi)
 
 > [!IMPORTANT]
 > Strategi Walt berevolusi dari pendekatan yang berpusat pada funding carry dan pemindaian berjeda menjadi arsitektur **3 mesin pencari peluang**, penilaian **TradingView/Funding/Berita berbobot 60/20/20**, dan **Radar 10-Menit Zero-Wait**. Semua sinyal melewati empat veto keras dan tujuh lapis proteksi sebelum eksekusi. Sistem memperluas peluang LONG dan SHORT dengan batas risiko, validasi stop-loss, dan pemantauan posisi.
@@ -94,7 +95,12 @@ Market Gravity bertindak sebagai booster skor/keyakinan. Ia tidak menghapus whit
 
 ### Pembersihan variabel dan secret
 
-Daftar pembersihan yang diminta mencakup variabel GitHub `DASHSCOPE_MODEL_V3_GLM`, `DASHSCOPE_MODEL_V4_GLM`, dan `DASHSCOPE_MODEL_AGG_FALLBACK`, serta secret duplikat salah ketik `GH_PATH`. `GH_PAT` disebut tetap aktif dan `DASHSCOPE_API_GEMINI_KEY` dipertahankan sebagai cadangan darurat. Status pengaturan GitHub tidak dapat dibuktikan hanya dari isi repositori: workflow saat ini masih merujuk variabel model tersebut dan fallback secret `GH_PATH`. Verifikasi penghapusan perlu dilakukan pada pengaturan repository.
+Daftar pembersihan telah selesai pada PR #35–#39:
+- Variabel GitHub `DASHSCOPE_MODEL_V3_GLM`, `DASHSCOPE_MODEL_V4_GLM`, dan `DASHSCOPE_MODEL_AGG_FALLBACK` sudah **dihapus**.
+- Secret duplikat salah ketik `GH_PATH` sudah **dihapus**.
+- `GH_PAT` tetap aktif sebagai PAT utama dengan izin Secrets + Variables read/write.
+- `DASHSCOPE_API_GEMINI_KEY` dipertahankan sebagai cadangan darurat untuk router ClassAI.
+- Workflow `risk-monitor.yml` meneruskan `RESEARCH_MODE=oak_single` untuk riset terpusat.
 
 ### Perubahan peran `STRATEGY_CONFIG_JSON`
 
@@ -105,11 +111,32 @@ Daftar pembersihan yang diminta mencakup variabel GitHub `DASHSCOPE_MODEL_V3_GLM
 | Kelompok | Parameter inti |
 |---|---|
 | Keputusan dan radar | `DECISION_ENGINE=tv_weighted`, `TV_CONTINUOUS_RADAR=on`, `TV_ENGINE3_ENABLED=on` |
-| Riset | `RESEARCH_MODE=oak_single`, riset segar E3 untuk saham AS |
-| Funding | `MIN_FUNDING_DAILY=0,50%`, `ALLOW_ENGINE1_SHORT` (default kode `false`) |
-| Risiko akun | `MAX_LEVERAGE=2`, buffer kas 15%, plafon posisi 15%, circuit breaker harian `-3%`, drawdown 15%, cooldown 3 jam |
+| Riset | `RESEARCH_MODE=oak_single`, riset segar E3 untuk saham AS, pengayaan snapshot untuk Telegram daily-scan (PR #38) |
+| Funding | `MIN_FUNDING_DAILY=0,50%`, `ALLOW_ENGINE1_SHORT` (default kode `false`), `expected_hold_hours=36,0` (selaras Engine 3) |
+| Risiko akun | `MAX_LEVERAGE=2`, buffer kas 15%, plafon posisi 15%, `risk_capital_usd=USDC` (peak drawdown guard 15% aktif nyata), circuit breaker harian `-3%`, cooldown 3 jam |
 | Eksekusi dan proteksi | `ALLOW_PREVIEW_WITHOUT_STOP_ECHO`, konfirmasi SL pasca-fill, `_prune_unprotected_positions()`, `OFF_HOURS_HOLD_POLICY=hybrid` |
 | Data dan ranking | TradingView `/global/scan`, TV CLI `v0.42.0`, ranking `Net-Edge`, filter ATR, adverse funding, SL/TP dan batas tahan per setup |
+
+## Pembaruan produksi: PR #38 dan PR #39
+
+### PR #38 — Pengayaan Snapshot untuk Telegram Daily-Scan
+
+Workflow `daily-scan.yml` sekarang meneruskan `v_snapshots` yang berisi skor tertimbang TV60/F20/N20 untuk setiap sinyal evaluasi. Format pelaporan Telegram diperkaya dengan informasi agregat:
+- **Skor tertimbang:** `S_total = 0.60 × S_TV + 0.20 × S_Fund + 0.20 × S_News`
+- **Kunci profit (TV Trend-Break):** jika posisi aktif memenuhi syarat MA 1H berbalik, Telegram melaporkan persiapan kunci.
+- **Logging Data Training:** setiap riset AI yang divalidasi otomatis dicatat ke tab Google Sheet `Data Training` dengan kolom snapshot tersimpan untuk auditabilitas downstream SFT.
+
+### PR #39 — Uji Out-of-Sample Ichimoku & Fib (Tools)
+
+Peralatan `tools/ichimoku_fib_backtest.py` menguji tiga varian filter penghentian order Engine 3:
+
+| Varian | Jumlah Trade | Win Rate | Net Return | Profit Factor | Max Drawdown | Status Produksi |
+|---|---|---|---|---|---|---|
+| **Baseline Engine 3 (TV_ICHIMOKU_FILTER=off)** | 49 | 51,0% | +19,44% | 1,31 | 11,47% | ✅ **AKTIF** |
+| Engine 3 + Ichimoku Kumo + Kijun SL + Fib 1.618x | 53 | 35,8% | -28,54% | 0,65 | 30,22% | ⚠️ Opt-in (default off) |
+| Confirmed Reversal Flip (SAR) | 50 | 38,0% | -19,43% | 0,73 | 26,52% | ❌ Tidak diaktifkan — hindari double whipsaw pada modal modal USDC |
+
+Kesimpulan: varian filter tambahan menunjukkan penurunan performansi OOS signifikan. Baseline Engine 3 tetap dipakai di produksi; varian alternatif tersedia untuk riset masa depan tetapi tidak direkomendasikan pada ekuitas kecil.
 
 ## Referensi repositori
 
