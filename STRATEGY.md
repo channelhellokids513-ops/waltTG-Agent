@@ -2,7 +2,7 @@
 
 **Pemilik:** Rizal Dicky  
 **Dibuat:** 13 November 2026  
-**Terakhir Diperbarui:** 21 Desember 2026 (3-Engine LONG & SHORT + Keputusan Berbobot **60% TradingView + 20% Funding + 20% Berita/AI** `DECISION_ENGINE=tv_weighted` + Radar Kontinu 10-Menit `TV_CONTINUOUS_RADAR=on` + `RESEARCH_MODE=oak_single` Token Plan + Seluruh Komoditas Aktif Walt)  
+**Terakhir Diperbarui:** 22 Desember 2026 (`main` `e162725`, PR #35–#39: 3-Engine LONG & SHORT + Keputusan Berbobot **60% TradingView + 20% Funding + 20% Berita/AI** `DECISION_ENGINE=tv_weighted` + Radar Kontinu 10-Menit `TV_CONTINUOUS_RADAR=on` + `RESEARCH_MODE=oak_single` Token Plan + `expected_hold_hours=36.0` + `risk_capital_usd=$20` + OOS Backtest `TV_ICHIMOKU_FILTER=off`)  
 **Dokumen Perubahan Lengkap (Lama -> Baru & Audit Parameter):** [docs/PERUBAHAN_STRATEGI_60_20_20.md](docs/PERUBAHAN_STRATEGI_60_20_20.md)  
 **Platform Eksekusi:** Walt Perps Relay API (`walletbot.me`) via GitHub Actions Autonomous Runner  
 **Decision & Research Engine:** **60% TradingView Global Scanner & CLI `v0.42.0`** (`tv_signal_engine.py`) + **20% Funding** + **20% Berita/AI** (`RESEARCH_MODE=oak_single`, 1 panggilan/aset via DashScope Token Plan `deepseek-v4-flash-0731` / `qwen3.8-flash` + OAK Research Remote MCP `oak_mcp_client.py`; mode 4-Voter `swarm` tetap tersedia sebagai opsi fallback)  
@@ -347,7 +347,9 @@ Mulai 21 Desember 2026 (PR #35, #36, #37), bot dilengkapi modul [tv_signal_engin
 - **Radar Kontinu 10-Menit Zero-Wait (`TV_CONTINUOUS_RADAR=on`):** Berjalan di dalam `risk-monitor.yml` (baik di `<55m` maupun saat `GEAR_0_IDLE`, cooldown `8 menit`, lock tunggal `walt-trading-account`, `0` rotasi OAuth ekstra, `0` spam Telegram saat `0` eksekusi, dengan `RESEARCH_MODE=oak_single` tersinkron).
 - **TV Trend-Break Profit Lock:** Posisi dengan profit harga `>= +0.75%` otomatis mengunci SL di `+0.30%` ketika `rec_ma_1h` TradingView berbalik arah (`<= -0.20` LONG / `>= +0.20` SHORT).
 - **Update Engine 2B Saham AS & Komoditas Aktif Walt (PR #29):** Engine 2B Saham AS (`ALLOW_STOCK_ENGINE2_SHORT=true`) dan Engine 2 Komoditas (`COMMODITY_FORECAST_ENGINE=on`, mencakup seluruh komoditas aktif Walt) kini mendukung **LONG Dip-Buy & SHORT Anti-Squeeze Exhaustion Fade** (`z >= +2.0`, `RSI >= 70`, konfirmasi rejection/exhaustion, `bull_pressure < 65`).
-- **Update Engine 1 SHORT (Desember 2026):** `ALLOW_ENGINE1_SHORT=true` diaktifkan kembali di produksi karena kini dilindungi oleh bobot **60% Sinyal TradingView** yang memblokir *counter-trend short*.
+- **Update Engine 1 SHORT (Desember 2026):** `ALLOW_ENGINE1_SHORT=true` diaktifkan kembali di produksi karena kini dilindungi oleh bobot **60% Sinyal TradingView** yang memblokir *counter-trend short*, dan `expected_hold_hours` di `STRATEGY_CONFIG_JSON` diselaraskan ke **`36.0` jam** (sejajar Engine 3) dengan `risk_capital_usd=$20` (peak drawdown guard `15%` = `$3` aktif nyata).
+- **Sinkronisasi Telegram & Data Training (PR #38):** `format_summary_telegram()` dan logging `Data Training` meneruskan `tv_snapshots` ke `decide_go_nogo()`, sehingga laporan `daily-scan.yml` menampilkan skor **`TV60/F20/N20`** yang sebenarnya.
+- **Validasi OOS Ichimoku & Anti-Revenge-Flip (PR #39, `tools/ichimoku_fib_backtest.py`):** Kolom native TradingView Ichimoku `1H/4H` tersedia di `tv_signal_engine.py`, namun uji OOS membuktikan **Baseline Engine 3 (`TV_ICHIMOKU_FILTER=off`) jauh lebih unggul** (`49` trade, win `51.0%`, net `+19.44%`, **PF `1.31`**, maxDD `11.47%`) dibanding Ichimoku+Kijun SL (`PF 0.65`, `-28.54%`) maupun Confirmed Reversal Flip/SAR (`PF 0.73`, `-19.43%`). Karena itu `TV_ICHIMOKU_FILTER` disetel default **`off`** dan *auto-revenge-flip* **tidak** diaktifkan.
 
 ---
 
@@ -456,6 +458,7 @@ Sistem beroperasi dengan arsitektur hibrida: cron internal GitHub Actions diduku
 - [`walt_bot.py`](walt_bot.py) — Core bot orchestrator (3-Engine: Funding Carry + Price Forecast + TradingView MTF Trend, 60/20/20 weighted decision, Radar 10-Menit, 7-layer anti-margin-call risk monitor & TV Trend-Break Profit Lock).
 - [`tv_signal_engine.py`](tv_signal_engine.py) — Mesin TradingView Global Scanner (`/global/scan`), wrapper `tv` CLI `v0.42.0`, Engine 3 MTF Trend (`LONG` & `SHORT`), evaluator keputusan berbobot **60/20/20**, dan `should_tv_trend_break_profit_lock()`.
 - [`tools/install_tv_cli.py`](tools/install_tv_cli.py) — Installer otomatis binary resmi `HumInvLitterae/tradingview-cli` `v0.42.0` dengan verifikasi checksum `SHA256SUMS`.
+- [`tools/ichimoku_fib_backtest.py`](tools/ichimoku_fib_backtest.py) — Skrip backtest OOS read-only pembanding Baseline Engine 3 vs. Ichimoku Kumo/Kijun/Fib vs. Confirmed Reversal Flip.
 - [`docs/PERUBAHAN_STRATEGI_60_20_20.md`](docs/PERUBAHAN_STRATEGI_60_20_20.md) — Dokumen lengkap evolusi strategi lama ke baru (60/20/20 + 3-Engine + Radar 10-Menit) serta audit parameter aktif vs. dorman.
 - [`price_forecast.py`](price_forecast.py) — Mesin Engine 2 (*Mean-Reversion Fade* Crypto `V4`/`V5`, Saham AS `S1`/`S2` LONG & SHORT anti-squeeze, dan seluruh Komoditas aktif Walt `C1`/`C2` LONG & SHORT).
 - [`token_manager.py`](file:///token_manager.py) — Otomasi refresh OAuth token Walt dan sinkronisasi secret GitHub via PyNaCl.
