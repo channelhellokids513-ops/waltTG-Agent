@@ -281,3 +281,20 @@ def test_format_summary_telegram_uses_tv_snapshot_60_20_20(monkeypatch):
         tv_snapshots={"BTC": _snap(asset="BTC", rec_all_1h=0.75)},
     )
     assert "TV60/F20/N20" in msg
+
+
+def test_ichimoku_kumo_filter_opt_in_rejects_inside_kumo_and_caps_kijun_sl(monkeypatch):
+    monkeypatch.setenv("TV_ICHIMOKU_FILTER", "on")
+    inside_kumo = _snap(asset="IN", rec_ma_4h=.5, rec_ma_1h=.5, close=100, atr_1h=.8,
+                        adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99, ema50_1h=98,
+                        macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55,
+                        ichimoku_lead1_1h=102, ichimoku_lead2_1h=98, ichimoku_tenkan_1h=100, ichimoku_kijun_1h=99)
+    above_kumo = _snap(asset="OUT", rec_ma_4h=.5, rec_ma_1h=.5, close=100, atr_1h=.8,
+                       adx_1h=25, plus_di_1h=30, minus_di_1h=10, ema20_1h=99, ema50_1h=98,
+                       macd_1h=2, macd_signal_1h=1, rec_all_15m=.2, rsi_1h=55,
+                       ichimoku_lead1_1h=97, ichimoku_lead2_1h=96, ichimoku_tenkan_1h=99.5, ichimoku_kijun_1h=98.0)
+    contracts = [{"base_asset": "IN", "volume_24h_usd": 2e6}, {"base_asset": "OUT", "volume_24h_usd": 2e6}]
+    res = tv.scan_tv_trend_opportunities(contracts, snapshots={"IN": inside_kumo, "OUT": above_kumo})
+    assert [r["asset"] for r in res] == ["OUT"]
+    assert res[0]["sl_pct"] == pytest.approx(0.022, abs=1e-4)
+    assert res[0]["tp_pct"] == pytest.approx(round(1.618 * 0.022, 4), abs=1e-4)

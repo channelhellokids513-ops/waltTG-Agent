@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional, Sequence
 DECISION_ENGINE_ENV = "DECISION_ENGINE"
 TV_CONTINUOUS_RADAR_ENV = "TV_CONTINUOUS_RADAR"
 TV_ENGINE3_ENABLED_ENV = "TV_ENGINE3_ENABLED"
+TV_ICHIMOKU_FILTER_ENV = "TV_ICHIMOKU_FILTER"
 TV_CLI_BIN_ENV = "TV_CLI_BIN"
 TV_CLI_VERSION_ENV = "TV_CLI_VERSION"
 
@@ -19,6 +20,7 @@ def _env_bool(key: str, default: bool) -> bool:
 
 def is_tv_continuous_radar_enabled() -> bool: return _env_bool(TV_CONTINUOUS_RADAR_ENV, True)
 def is_tv_engine3_enabled() -> bool: return _env_bool(TV_ENGINE3_ENABLED_ENV, True)
+def is_tv_ichimoku_filter_enabled() -> bool: return _env_bool(TV_ICHIMOKU_FILTER_ENV, False)
 
 _STOCKS = {"NVDA":"NASDAQ:NVDA","AAPL":"NASDAQ:AAPL","MSFT":"NASDAQ:MSFT","AMZN":"NASDAQ:AMZN","GOOGL":"NASDAQ:GOOGL","META":"NASDAQ:META","TSLA":"NASDAQ:TSLA","AMD":"NASDAQ:AMD","PLTR":"NASDAQ:PLTR","COIN":"NASDAQ:COIN","MSTR":"NASDAQ:MSTR","NBIS":"NASDAQ:NBIS","SNDK":"NASDAQ:SNDK","CRCL":"NYSE:CRCL","SPY":"AMEX:SPY","QQQ":"NASDAQ:QQQ","LIT":"AMEX:LIT","SOXL":"AMEX:SOXL","US100":"CME_MINI:NQ1!"}
 _PREIPO = {"ANTHROPIC","OPENAI","SPACEX","SPCX","STRIPE","XAI","DATABRICKS","ANDURIL","ANT"}
@@ -94,6 +96,8 @@ class TVSignalSnapshot:
     macd_1h: float = 0.0; macd_signal_1h: float = 0.0; adx_1h: float = 0.0; plus_di_1h: float = 0.0; minus_di_1h: float = 0.0
     ema20_1h: float = 0.0; ema50_1h: float = 0.0; ema200_1h: float = 0.0; bb_upper_1h: float = 0.0; bb_lower_1h: float = 0.0
     rel_vol_10d: float = 0.0; earnings_ts: Optional[float] = None; days_to_earnings: Optional[float] = None; fetched_at: float = 0.0
+    ichimoku_kijun_1h: float = 0.0; ichimoku_tenkan_1h: float = 0.0; ichimoku_lead1_1h: float = 0.0; ichimoku_lead2_1h: float = 0.0
+    ichimoku_kijun_4h: float = 0.0; ichimoku_tenkan_4h: float = 0.0; ichimoku_lead1_4h: float = 0.0; ichimoku_lead2_4h: float = 0.0
 
 _CACHE: dict[str, tuple[float, TVSignalSnapshot]] = {}
 _CACHE_LOCK = threading.RLock()
@@ -112,7 +116,7 @@ def fetch_tv_snapshots(assets: Sequence[str], *, ttl_sec: float = 60.0, http_pos
             import requests
             http_post = requests.post
         except ImportError: return output
-    fields = ["close|1", "volume|1", "ATR|1", "ATR|60", "Recommend.All|15", "Recommend.All|60", "Recommend.All|240", "Recommend.All|1D", "Recommend.MA|15", "Recommend.MA|60", "Recommend.MA|240", "Recommend.Other|15", "Recommend.Other|60", "Recommend.Other|240", "RSI|15", "RSI|60", "RSI|240", "RSI|1D", "MACD.macd|60", "MACD.signal|60", "ADX|60", "ADX+DI|60", "ADX-DI|60", "EMA20|60", "EMA50|60", "EMA200|60", "BB.upper|60", "BB.lower|60", "relative_volume_10d_calc|60", "earnings_release_next_date"]
+    fields = ["close|1", "volume|1", "ATR|1", "ATR|60", "Recommend.All|15", "Recommend.All|60", "Recommend.All|240", "Recommend.All|1D", "Recommend.MA|15", "Recommend.MA|60", "Recommend.MA|240", "Recommend.Other|15", "Recommend.Other|60", "Recommend.Other|240", "RSI|15", "RSI|60", "RSI|240", "RSI|1D", "MACD.macd|60", "MACD.signal|60", "ADX|60", "ADX+DI|60", "ADX-DI|60", "EMA20|60", "EMA50|60", "EMA200|60", "BB.upper|60", "BB.lower|60", "relative_volume_10d_calc|60", "earnings_release_next_date", "Ichimoku.BLine|60", "Ichimoku.CLine|60", "Ichimoku.Lead1|60", "Ichimoku.Lead2|60", "Ichimoku.BLine|240", "Ichimoku.CLine|240", "Ichimoku.Lead1|240", "Ichimoku.Lead2|240"]
     for start in range(0, len(missing), 80):
         chunk = missing[start:start+80]; pairs = [(a, map_walt_to_tv_ticker(a)) for a in chunk]; pairs = [(a,s) for a,s in pairs if s]
         if not pairs: continue
@@ -126,7 +130,7 @@ def fetch_tv_snapshots(assets: Sequence[str], *, ttl_sec: float = 60.0, http_pos
             row = next((r for r in rows if r.get("s") == symbol), None)
             if not row: continue
             vals = row.get("d", []); vals += [None] * (len(fields)-len(vals)); n = lambda i, d=0.0: _num(vals[i], d)
-            snap = TVSignalSnapshot(asset=asset, tv_symbol=symbol, close=n(0), volume=n(1), atr_1d=n(2), atr_1h=n(3), rec_all_15m=n(4), rec_all_1h=n(5), rec_all_4h=n(6), rec_all_1d=n(7), rec_ma_15m=n(8), rec_ma_1h=n(9), rec_ma_4h=n(10), rec_other_15m=n(11), rec_other_1h=n(12), rec_other_4h=n(13), rsi_15m=n(14,50), rsi_1h=n(15,50), rsi_4h=n(16,50), rsi_1d=n(17,50), macd_1h=n(18), macd_signal_1h=n(19), adx_1h=n(20), plus_di_1h=n(21), minus_di_1h=n(22), ema20_1h=n(23), ema50_1h=n(24), ema200_1h=n(25), bb_upper_1h=n(26), bb_lower_1h=n(27), rel_vol_10d=n(28), earnings_ts=n(29,None), fetched_at=now)
+            snap = TVSignalSnapshot(asset=asset, tv_symbol=symbol, close=n(0), volume=n(1), atr_1d=n(2), atr_1h=n(3), rec_all_15m=n(4), rec_all_1h=n(5), rec_all_4h=n(6), rec_all_1d=n(7), rec_ma_15m=n(8), rec_ma_1h=n(9), rec_ma_4h=n(10), rec_other_15m=n(11), rec_other_1h=n(12), rec_other_4h=n(13), rsi_15m=n(14,50), rsi_1h=n(15,50), rsi_4h=n(16,50), rsi_1d=n(17,50), macd_1h=n(18), macd_signal_1h=n(19), adx_1h=n(20), plus_di_1h=n(21), minus_di_1h=n(22), ema20_1h=n(23), ema50_1h=n(24), ema200_1h=n(25), bb_upper_1h=n(26), bb_lower_1h=n(27), rel_vol_10d=n(28), earnings_ts=n(29,None), fetched_at=now, ichimoku_kijun_1h=n(30), ichimoku_tenkan_1h=n(31), ichimoku_lead1_1h=n(32), ichimoku_lead2_1h=n(33), ichimoku_kijun_4h=n(34), ichimoku_tenkan_4h=n(35), ichimoku_lead1_4h=n(36), ichimoku_lead2_4h=n(37))
             if snap.earnings_ts and snap.earnings_ts > now: snap.days_to_earnings = (snap.earnings_ts-now)/86400
             with _CACHE_LOCK: _CACHE[asset.upper()] = (now, snap)
             output[asset] = snap
@@ -196,10 +200,22 @@ def scan_tv_trend_opportunities(contracts, *, snapshots=None, exclude_assets=Non
         if close <= 0 or atr / close < .006: continue
         side = "long" if (s.rec_ma_4h >= .30 and s.rec_ma_1h >= .40 and close > s.ema20_1h > s.ema50_1h and s.adx_1h >= 22 and s.plus_di_1h > s.minus_di_1h and s.macd_1h > s.macd_signal_1h and s.rec_all_15m >= .15 and 42 <= s.rsi_1h <= 68) else "short" if (s.rec_ma_4h <= -.30 and s.rec_ma_1h <= -.40 and close < s.ema20_1h < s.ema50_1h and s.adx_1h >= 22 and s.minus_di_1h > s.plus_di_1h and s.macd_1h < s.macd_signal_1h and s.rec_all_15m <= -.15 and 32 <= s.rsi_1h <= 58) else None
         if not side: continue
+        use_ichi = is_tv_ichimoku_filter_enabled()
+        if use_ichi and s.ichimoku_lead1_1h > 0 and s.ichimoku_lead2_1h > 0:
+            kumo_hi, kumo_lo = max(s.ichimoku_lead1_1h, s.ichimoku_lead2_1h), min(s.ichimoku_lead1_1h, s.ichimoku_lead2_1h)
+            if side == "long" and (close <= kumo_hi or (s.ichimoku_tenkan_1h > 0 and s.ichimoku_kijun_1h > 0 and s.ichimoku_tenkan_1h < s.ichimoku_kijun_1h * 0.998)):
+                continue
+            if side == "short" and (close >= kumo_lo or (s.ichimoku_tenkan_1h > 0 and s.ichimoku_kijun_1h > 0 and s.ichimoku_tenkan_1h > s.ichimoku_kijun_1h * 1.002)):
+                continue
         funding = float(c["funding_daily"]) if c.get("funding_daily") is not None else float(c.get("funding_rate_hourly", 0.0) or 0.0) * 24.0
         adverse = max(0.0, funding if side == "long" else -funding)
         if adverse > .0015: continue
-        slip = float(c.get("price_slippage", c.get("slippage", 0)) or 0); atr_est = _clamp((atr/close)*math.sqrt(24), .014, .060); sl = round(_clamp(1.1*atr_est, .015, .035), 4); tp = round(max(.022, 1.6*sl), 4); cost = max(.0028, .0018+max(0, slip)); gross = round(max(.0075, .45*tp), 6); edge = round(gross-cost-adverse, 6)
+        slip = float(c.get("price_slippage", c.get("slippage", 0)) or 0); atr_est = _clamp((atr/close)*math.sqrt(24), .014, .060); sl = round(_clamp(1.1*atr_est, .015, .035), 4)
+        if use_ichi and s.ichimoku_kijun_1h > 0:
+            kijun_dist = abs(close - s.ichimoku_kijun_1h) / close + 0.002
+            if 0.015 <= kijun_dist <= 0.035:
+                sl = round(min(sl, kijun_dist), 4)
+        tp = round(max(.022, (1.618 if use_ichi else 1.6)*sl), 4); cost = max(.0028, .0018+max(0, slip)); gross = round(max(.0075, .45*tp), 6); edge = round(gross-cost-adverse, 6)
         if edge < .0018: continue
         results.append({"contract_id":c.get("contract_id",c.get("id",asset)),"asset":asset,"side":side,"setup":"TV3_MTF_TREND_LONG" if side=="long" else "TV3_MTF_TREND_SHORT","sl_pct":sl,"tp_pct":tp,"max_hold_hours":36.0,"expected_gross_pct":gross,"expected_net_edge_pct":edge,"adverse_funding_daily":adverse,"funding_daily":funding,"volume_24h":cand_vols[key],"max_leverage":c.get("max_leverage",1),"min_size_base":c.get("min_size_base",0),"max_size_base":c.get("max_size_base",0),"max_size_quote":c.get("max_size_quote",0),"price_slippage":slip,"reason":f"TV MTF trend {side}; MA4h={s.rec_ma_4h:+.2f}, MA1h={s.rec_ma_1h:+.2f}, ADX={s.adx_1h:.1f}, edge={edge:.4%}"})
     return sorted(results,key=lambda x:x["expected_net_edge_pct"],reverse=True)[:max(0,int(max_signals))]
